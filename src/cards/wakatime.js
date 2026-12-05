@@ -2,21 +2,17 @@
 
 import { Card } from "../common/Card.js";
 import { getCardColors } from "../common/color.js";
+import { encodeHTML } from "../common/html.js";
 import { I18n } from "../common/I18n.js";
 import { clampValue, lowercaseTrim } from "../common/ops.js";
 import { createProgressNode, flexLayout } from "../common/render.js";
 import { wakatimeCardLocales } from "../translations.js";
 
-/** Import language colors.
- *
- * @description Here we use the workaround found in
- * https://stackoverflow.com/questions/66726365/how-should-i-import-json-in-node
- * since vercel is using v16.14.0 which does not yet support json imports without the
- * --experimental-json-modules flag.
- */
-import { createRequire } from "module";
-const require = createRequire(import.meta.url);
-const languageColors = require("../common/languageColors.json"); // now works
+// Language colors are loaded as a JSON module. Import attributes are
+// supported natively by Node >= 22, workerd, and esbuild, so no createRequire
+// workaround is needed (and createRequire cannot work inside Workers, where
+// there is no filesystem).
+import languageColors from "../common/languageColors.json" with { type: "json" };
 
 const DEFAULT_CARD_WIDTH = 495;
 const MIN_CARD_WIDTH = 250;
@@ -74,11 +70,13 @@ const createCompactLangNode = ({ lang, x, y, display_format }) => {
   const color = languageColors[lang.name] || "#858585";
   const value = formatLanguageValue({ display_format, lang });
 
+  // SEC-003: `lang.name`/`lang.text` are attacker-controlled upstream
+  // WakaTime fields rendered raw into SVG markup — XML-escape them.
   return `
     <g transform="translate(${x}, ${y})">
       <circle cx="5" cy="6" r="5" fill="${color}" />
       <text data-testid="lang-name" x="15" y="10" class='lang-name'>
-        ${lang.name} - ${value}
+        ${encodeHTML(String(lang.name))} - ${encodeHTML(String(value))}
       </text>
     </g>
   `;
@@ -152,14 +150,19 @@ const createTextNode = ({
         delay: staggerDelay + 300,
       });
 
+  // SEC-003: `label`/`value` derive from untrusted upstream WakaTime
+  // fields; XML-escape before interpolating into SVG markup.
+  const safeLabel = encodeHTML(String(label));
+  const safeValue = encodeHTML(String(value));
+
   return `
     <g class="stagger" style="animation-delay: ${staggerDelay}ms" transform="translate(25, 0)">
-      <text class="stat bold" y="12.5" data-testid="${id}">${label}:</text>
+      <text class="stat bold" y="12.5" data-testid="${encodeHTML(String(id))}">${safeLabel}:</text>
       <text
         class="stat"
         x="${hideProgress ? HIDDEN_PROGRESSBAR_PADDING : PROGRESSBAR_PADDING + progressBarWidth}"
         y="12.5"
-      >${value}</text>
+      >${safeValue}</text>
       ${cardProgress}
     </g>
   `;

@@ -130,6 +130,44 @@ describe("WakaTime fetcher", () => {
       "Could not resolve to a User with the login of 'noone'",
     );
   });
+
+  it("rejects an omitted api_domain when the allowlist excludes wakatime.com (SEC-002)", async () => {
+    process.env.WAKATIME_ALLOWED_DOMAINS = "waka.example.com";
+    try {
+      await expect(
+        fetchWakatimeStats({ username: "anuraghazra" }),
+      ).rejects.toThrow("The requested api_domain is not allowed");
+    } finally {
+      delete process.env.WAKATIME_ALLOWED_DOMAINS;
+    }
+
+    // No outbound request may happen when the default host is not allowlisted.
+    expect(mock.history.get.length).toBe(0);
+  });
+
+  it("rejects a blank api_domain when the allowlist excludes wakatime.com (SEC-002)", async () => {
+    process.env.WAKATIME_ALLOWED_DOMAINS = "waka.example.com";
+    try {
+      await expect(
+        fetchWakatimeStats({ username: "anuraghazra", api_domain: "  " }),
+      ).rejects.toThrow("The requested api_domain is not allowed");
+    } finally {
+      delete process.env.WAKATIME_ALLOWED_DOMAINS;
+    }
+
+    expect(mock.history.get.length).toBe(0);
+  });
+
+  it.each(["2130706433", "0x7f000001", "127.1", "0177.0.0.1"])(
+    "rejects obfuscated IPv4 api_domain '%s' (SEC-002)",
+    async (api_domain) => {
+      await expect(
+        fetchWakatimeStats({ username: "anuraghazra", api_domain }),
+      ).rejects.toThrow("The requested api_domain is not allowed");
+
+      expect(mock.history.get.length).toBe(0);
+    },
+  );
 });
 
 export { wakaTimeData };
