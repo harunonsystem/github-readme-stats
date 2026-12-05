@@ -16,13 +16,16 @@ import {
  * @returns {string} The validated hostname.
  */
 const resolveApiDomain = (api_domain) => {
-  if (!api_domain || !String(api_domain).trim()) {
-    return "wakatime.com";
-  }
   const allowed = parseWakatimeAllowedDomains(
     process.env.WAKATIME_ALLOWED_DOMAINS,
   );
-  const result = validateWakatimeApiDomain(api_domain, allowed);
+  // SEC-002: an omitted/blank api_domain falls back to "wakatime.com", but
+  // the default must pass the same allowlist check — an operator who
+  // restricts WAKATIME_ALLOWED_DOMAINS to custom hosts must not be bypassed
+  // by simply omitting the parameter.
+  const effective =
+    api_domain && String(api_domain).trim() ? api_domain : "wakatime.com";
+  const result = validateWakatimeApiDomain(effective, allowed);
   if (!result.ok) {
     throw new CustomError(
       "The requested api_domain is not allowed",

@@ -42,6 +42,26 @@ const validateWakatimeApiDomain = (
     return { ok: false, reason: "malformed" };
   }
 
+  // SEC-002: reject non-standard numeric/obfuscated IPv4 notations. The
+  // WHATWG URL parser normalizes decimal ("2130706433"), hex ("0x7f000001"),
+  // shorthand ("127.1") and octal ("0177.0.0.1") IPv4 forms into the dotted
+  // quad they really are — check the normalized hostname, not just the raw
+  // input. Anything the URL parser rewrites or cannot parse is not a bare
+  // hostname either.
+  let parsedHostname;
+  try {
+    parsedHostname = new URL(`https://${normalized}`).hostname;
+  } catch {
+    return { ok: false, reason: "malformed" };
+  }
+  if (
+    parsedHostname !== normalized ||
+    IPV4_LITERAL.test(parsedHostname) ||
+    parsedHostname.includes(":")
+  ) {
+    return { ok: false, reason: "malformed" };
+  }
+
   if (!allowedDomains.includes(normalized)) {
     return { ok: false, reason: "not_allowed" };
   }

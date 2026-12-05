@@ -127,6 +127,10 @@ const wakaTimeData = {
 
 afterEach(() => {
   mock.reset();
+  // syncEnv copies bindings into process.env; clear test-only keys so one
+  // test's bindings cannot leak into the next test's fetcher validation.
+  delete process.env.WAKATIME_ALLOWED_DOMAINS;
+  delete process.env.GIST_WHITELIST;
 });
 
 /**
@@ -263,6 +267,18 @@ describe("Cloudflare Workers entrypoint", () => {
     expect(res.headers.get("Content-Type")).toBe("image/svg+xml");
   });
 
+  it("trims whitespace around GIST_WHITELIST commas (SEC-001)", async () => {
+    mock.onPost("https://api.github.com/graphql").reply(200, gist_data);
+
+    const res = await worker.fetch(
+      new Request("https://example.com/api/gist?id=def456"),
+      { ...OWNER_ENV, GIST_WHITELIST: "abc123, def456 , ghi789" },
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("image/svg+xml");
+  });
+
   it("renders /api/wakatime", async () => {
     mock
       .onGet(
@@ -303,6 +319,12 @@ describe("Cloudflare Workers entrypoint", () => {
     "169.254.169.254",
     "[::1]",
     "evil%20example",
+    // SEC-002: non-standard numeric/obfuscated IPv4 notations all resolve
+    // to loopback after WHATWG URL normalization.
+    "2130706433",
+    "0x7f000001",
+    "127.1",
+    "0177.0.0.1",
   ])("rejects api_domain '%s' on /api/wakatime (SEC-002)", async (domain) => {
     const res = await fetchWorker(
       `/api/wakatime?username=harunonsystem&api_domain=${encodeURIComponent(domain)}`,
@@ -333,6 +355,45 @@ describe("Cloudflare Workers entrypoint", () => {
         "https://example.com/api/wakatime?username=harunonsystem&api_domain=waka.example.com",
       ),
       { ...OWNER_ENV, WAKATIME_ALLOWED_DOMAINS: "waka.example.com" },
+    );
+
+    expect(res.status).toBe(200);
+  });
+
+  it("rejects an omitted api_domain when the allowlist excludes wakatime.com (SEC-002)", async () => {
+    const res = await worker.fetch(
+      new Request("https://example.com/api/wakatime?username=harunonsystem"),
+      { ...OWNER_ENV, WAKATIME_ALLOWED_DOMAINS: "waka.example.com" },
+    );
+
+    // The default upstream host is not allowlisted, so the request must be
+    // rejected before any outbound call happens.
+    expect(res.status).toBe(403);
+    expect(mock.history.get.length).toBe(0);
+  });
+
+  it("rejects a blank api_domain when the allowlist excludes wakatime.com (SEC-002)", async () => {
+    const res = await worker.fetch(
+      new Request(
+        "https://example.com/api/wakatime?username=harunonsystem&api_domain=%20",
+      ),
+      { ...OWNER_ENV, WAKATIME_ALLOWED_DOMAINS: "waka.example.com" },
+    );
+
+    expect(res.status).toBe(403);
+    expect(mock.history.get.length).toBe(0);
+  });
+
+  it("still permits an omitted api_domain with the default allowlist (SEC-002)", async () => {
+    mock
+      .onGet(
+        "https://wakatime.com/api/v1/users/harunonsystem/stats?is_including_today=true",
+      )
+      .reply(200, wakaTimeData);
+
+    const res = await worker.fetch(
+      new Request("https://example.com/api/wakatime?username=harunonsystem"),
+      { ...OWNER_ENV, WAKATIME_ALLOWED_DOMAINS: "wakatime.com" },
     );
 
     expect(res.status).toBe(200);
@@ -524,5 +585,52 @@ describe("Cloudflare Workers entrypoint", () => {
     );
 
     expect(res.status).toBe(200);
+  });
+
+  it.each([
+    ["/", 308],
+    ["/nope", 404],
+    ["/api/gist?id=abc123", 403],
+    ["/api?username=a&username=b", 400],
+  ])(
+    "HEAD %s returns an empty body with status %d preserved (RVW-001)",
+    async (path, status) => {
+      const res = await worker.fetch(
+        new Request(`https://example.com${path}`, { method: "HEAD" }),
+        OWNER_ENV,
+      );
+
+      expect(res.status).toBe(status);
+      const body = await res.text();
+      expect(body).toBe("");
+    },
+  );
+
+  it("HEAD / preserves the redirect Location header (RVW-001)", async () => {
+    const res = await worker.fetch(
+      new Request("https://example.com/", { method: "HEAD" }),
+      OWNER_ENV,
+    );
+
+    expect(res.status).toBe(308);
+    expect(res.headers.get("Location")).toBe(
+      "https://github.com/anuraghazra/github-readme-stats",
+    );
+    const body = await res.text();
+    expect(body).toBe("");
+  });
+
+  it("HEAD error cards also return an empty body (RVW-001)", async () => {
+    const res = await worker.fetch(
+      new Request("https://example.com/api?username=nottheowner", {
+        method: "HEAD",
+      }),
+      OWNER_ENV,
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("image/svg+xml");
+    const body = await res.text();
+    expect(body).toBe("");
   });
 });

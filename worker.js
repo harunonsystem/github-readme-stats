@@ -150,13 +150,14 @@ const guardGistAccess = (env, id) => {
  * @returns {Response|null} 400/403 response when rejected, null when allowed.
  */
 const guardWakatimeDomain = (env, apiDomain) => {
-  if (!apiDomain || !apiDomain.trim()) {
-    return null;
-  }
   const allowed = parseWakatimeAllowedDomains(
     readConfig(env, "WAKATIME_ALLOWED_DOMAINS"),
   );
-  const result = validateWakatimeApiDomain(apiDomain, allowed);
+  // An omitted/blank api_domain defaults to "wakatime.com" downstream;
+  // validate that default against the allowlist too so a restrictive
+  // WAKATIME_ALLOWED_DOMAINS cannot be bypassed by omitting the parameter.
+  const effective = apiDomain && apiDomain.trim() ? apiDomain : "wakatime.com";
+  const result = validateWakatimeApiDomain(effective, allowed);
   if (result.ok) {
     return null;
   }
@@ -251,12 +252,82 @@ const runHandler = async (request, handler) => {
     headers.set("X-Content-Type-Options", "nosniff");
   }
 
-  if (request.method === "HEAD") {
-    // Preserve status code and headers, but never send a body on HEAD.
-    return new Response(null, { status: statusCode, headers });
+  return new Response(body, { status: statusCode, headers });
+};
+
+/**
+ * Route a request to its response. Split from `fetch` so HEAD body
+ * stripping can be applied centrally to every response — redirects, early
+ * error responses (400/403/404/405) and handler output alike.
+ *
+ * @param {Request} request Incoming request.
+ * @param {Record<string, unknown>} env Environment bindings.
+ * @returns {Promise<Response>} Response.
+ */
+const routeRequest = async (request, env) => {
+  syncEnv(env);
+
+  // RVW-001: only read methods are ever valid for this service.
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { Allow: "GET, HEAD" },
+    });
   }
 
-  return new Response(body, { status: statusCode, headers });
+  const url = new URL(request.url);
+
+  // RVW-001: duplicated guarded keys could smuggle merged values past
+  // exact-match allowlists; reject them before any handler runs.
+  const duplicateKey = findDuplicateGuardedKey(url);
+  if (duplicateKey) {
+    return new Response(
+      `Bad Request: duplicate query parameter '${duplicateKey}'`,
+      { status: 400 },
+    );
+  }
+
+  // Normalize trailing slashes: "/api/top-langs/" -> "/api/top-langs".
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+
+  if (path === "/") {
+    // Preserve vercel.json redirect behavior.
+    return Response.redirect(UPSTREAM_REDIRECT_URL, 308);
+  }
+
+  const handler = ROUTES[path];
+  if (!handler) {
+    return new Response("Not found", { status: 404 });
+  }
+
+  // SEC-001: /api/gist fails closed unless GIST_WHITELIST allowlists the id.
+  if (path === "/api/gist") {
+    const denied = guardGistAccess(
+      env,
+      url.searchParams.get("id") ?? undefined,
+    );
+    if (denied) {
+      return denied;
+    }
+  }
+
+  // SEC-002: /api/wakatime api_domain is restricted before any outbound call.
+  if (path === "/api/wakatime") {
+    const denied = guardWakatimeDomain(
+      env,
+      url.searchParams.get("api_domain") ?? undefined,
+    );
+    if (denied) {
+      return denied;
+    }
+  }
+
+  try {
+    return await runHandler(request, handler);
+  } catch (err) {
+    console.error(err);
+    return new Response("Internal Server Error", { status: 500 });
+  }
 };
 
 export default {
@@ -268,68 +339,15 @@ export default {
    * @returns {Promise<Response>} Response.
    */
   async fetch(request, env) {
-    syncEnv(env);
-
-    // RVW-001: only read methods are ever valid for this service.
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method Not Allowed", {
-        status: 405,
-        headers: { Allow: "GET, HEAD" },
+    const response = await routeRequest(request, env);
+    if (request.method === "HEAD") {
+      // RFC 9110: a HEAD response never carries a body, regardless of which
+      // code path produced it. Status and headers are preserved exactly.
+      return new Response(null, {
+        status: response.status,
+        headers: response.headers,
       });
     }
-
-    const url = new URL(request.url);
-
-    // RVW-001: duplicated guarded keys could smuggle merged values past
-    // exact-match allowlists; reject them before any handler runs.
-    const duplicateKey = findDuplicateGuardedKey(url);
-    if (duplicateKey) {
-      return new Response(
-        `Bad Request: duplicate query parameter '${duplicateKey}'`,
-        { status: 400 },
-      );
-    }
-
-    // Normalize trailing slashes: "/api/top-langs/" -> "/api/top-langs".
-    const path = url.pathname.replace(/\/+$/, "") || "/";
-
-    if (path === "/") {
-      // Preserve vercel.json redirect behavior.
-      return Response.redirect(UPSTREAM_REDIRECT_URL, 308);
-    }
-
-    const handler = ROUTES[path];
-    if (!handler) {
-      return new Response("Not found", { status: 404 });
-    }
-
-    // SEC-001: /api/gist fails closed unless GIST_WHITELIST allowlists the id.
-    if (path === "/api/gist") {
-      const denied = guardGistAccess(
-        env,
-        url.searchParams.get("id") ?? undefined,
-      );
-      if (denied) {
-        return denied;
-      }
-    }
-
-    // SEC-002: /api/wakatime api_domain is restricted before any outbound call.
-    if (path === "/api/wakatime") {
-      const denied = guardWakatimeDomain(
-        env,
-        url.searchParams.get("api_domain") ?? undefined,
-      );
-      if (denied) {
-        return denied;
-      }
-    }
-
-    try {
-      return await runHandler(request, handler);
-    } catch (err) {
-      console.error(err);
-      return new Response("Internal Server Error", { status: 500 });
-    }
+    return response;
   },
 };
