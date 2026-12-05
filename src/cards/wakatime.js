@@ -2,6 +2,7 @@
 
 import { Card } from "../common/Card.js";
 import { getCardColors } from "../common/color.js";
+import { encodeHTML } from "../common/html.js";
 import { I18n } from "../common/I18n.js";
 import { clampValue, lowercaseTrim } from "../common/ops.js";
 import { createProgressNode, flexLayout } from "../common/render.js";
@@ -69,11 +70,13 @@ const createCompactLangNode = ({ lang, x, y, display_format }) => {
   const color = languageColors[lang.name] || "#858585";
   const value = formatLanguageValue({ display_format, lang });
 
+  // SEC-003: `lang.name`/`lang.text` are attacker-controlled upstream
+  // WakaTime fields rendered raw into SVG markup — XML-escape them.
   return `
     <g transform="translate(${x}, ${y})">
       <circle cx="5" cy="6" r="5" fill="${color}" />
       <text data-testid="lang-name" x="15" y="10" class='lang-name'>
-        ${lang.name} - ${value}
+        ${encodeHTML(String(lang.name))} - ${encodeHTML(String(value))}
       </text>
     </g>
   `;
@@ -147,14 +150,19 @@ const createTextNode = ({
         delay: staggerDelay + 300,
       });
 
+  // SEC-003: `label`/`value` derive from untrusted upstream WakaTime
+  // fields; XML-escape before interpolating into SVG markup.
+  const safeLabel = encodeHTML(String(label));
+  const safeValue = encodeHTML(String(value));
+
   return `
     <g class="stagger" style="animation-delay: ${staggerDelay}ms" transform="translate(25, 0)">
-      <text class="stat bold" y="12.5" data-testid="${id}">${label}:</text>
+      <text class="stat bold" y="12.5" data-testid="${encodeHTML(String(id))}">${safeLabel}:</text>
       <text
         class="stat"
         x="${hideProgress ? HIDDEN_PROGRESSBAR_PADDING : PROGRESSBAR_PADDING + progressBarWidth}"
         y="12.5"
-      >${value}</text>
+      >${safeValue}</text>
       ${cardProgress}
     </g>
   `;

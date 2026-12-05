@@ -14,6 +14,10 @@
  * sync string bindings into `process.env` per request as a defensive measure;
  * bindings are constant for the lifetime of an isolate so this never leaks
  * per-request state.
+ *
+ * Security-critical configuration (GIST_WHITELIST, WAKATIME_ALLOWED_DOMAINS)
+ * is read from the Workers `env` binding object per request — never cached
+ * from `process.env` — so unset/empty values always fail closed.
  */
 
 import axios from "axios";
@@ -23,6 +27,10 @@ import apiIndex from "./api/index.js";
 import apiPin from "./api/pin.js";
 import apiTopLangs from "./api/top-langs.js";
 import apiWakatime from "./api/wakatime.js";
+import {
+  parseWakatimeAllowedDomains,
+  validateWakatimeApiDomain,
+} from "./src/common/net.js";
 
 // Axios would otherwise select the Node `http` adapter under `nodejs_compat`.
 // The `fetch` adapter is the supported transport inside Workers.
@@ -30,6 +38,19 @@ axios.defaults.adapter = "fetch";
 
 const UPSTREAM_REDIRECT_URL =
   "https://github.com/anuraghazra/github-readme-stats";
+
+const SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+/**
+ * Query keys that gate access or input validation. Duplicates are rejected
+ * because merged/collapsed values could bypass exact-match allowlists.
+ */
+const GUARDED_QUERY_KEYS = new Set([
+  "username",
+  "id",
+  "api_domain",
+  "border_radius",
+]);
 
 /**
  * Route table. Keys are normalized paths (no trailing slash).
@@ -63,6 +84,111 @@ const syncEnv = (env) => {
 };
 
 /**
+ * Read a config value preferring the Workers `env` binding. When `env` is
+ * provided (always inside workerd) it is authoritative — a missing key means
+ * unset, so tests and deployments cannot leak stale `process.env` values.
+ *
+ * @param {Record<string, unknown>|undefined} env Workers environment bindings.
+ * @param {string} key Config key.
+ * @returns {string|undefined} The config value, if set.
+ */
+const readConfig = (env, key) => {
+  if (env) {
+    return typeof env[key] === "string"
+      ? /** @type {string} */ (env[key])
+      : undefined;
+  }
+  return process.env[key];
+};
+
+/**
+ * Parse a comma-separated list env var into trimmed non-empty entries.
+ *
+ * @param {string|undefined} raw Raw env value.
+ * @returns {string[]} Parsed entries.
+ */
+const parseCsvEnv = (raw) => {
+  if (!raw) {
+    return [];
+  }
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+};
+
+/**
+ * SEC-001: fail closed on /api/gist. Returns a 403 Response when access is
+ * denied, or null when the request may proceed.
+ *
+ * @param {Record<string, unknown>|undefined} env Workers environment bindings.
+ * @param {string|undefined} id Requested gist id.
+ * @returns {Response|null} 403 response when denied, null when allowed.
+ */
+const guardGistAccess = (env, id) => {
+  const whitelist = parseCsvEnv(readConfig(env, "GIST_WHITELIST"));
+  if (whitelist.length === 0) {
+    return new Response(
+      "Forbidden: /api/gist is disabled because GIST_WHITELIST is not configured",
+      { status: 403 },
+    );
+  }
+  if (!id || !whitelist.includes(id)) {
+    return new Response("Forbidden: gist id is not whitelisted", {
+      status: 403,
+    });
+  }
+  return null;
+};
+
+/**
+ * SEC-002: validate the requested WakaTime api_domain before invoking the
+ * handler. Returns an error Response when rejected, or null when allowed.
+ *
+ * @param {Record<string, unknown>|undefined} env Workers environment bindings.
+ * @param {string|undefined} apiDomain Requested api_domain.
+ * @returns {Response|null} 400/403 response when rejected, null when allowed.
+ */
+const guardWakatimeDomain = (env, apiDomain) => {
+  if (!apiDomain || !apiDomain.trim()) {
+    return null;
+  }
+  const allowed = parseWakatimeAllowedDomains(
+    readConfig(env, "WAKATIME_ALLOWED_DOMAINS"),
+  );
+  const result = validateWakatimeApiDomain(apiDomain, allowed);
+  if (result.ok) {
+    return null;
+  }
+  if (result.reason === "not_allowed") {
+    return new Response("Forbidden: api_domain is not allowlisted", {
+      status: 403,
+    });
+  }
+  return new Response("Bad Request: invalid api_domain", { status: 400 });
+};
+
+/**
+ * Detect duplicate occurrences of guarded query keys in the raw query string.
+ *
+ * @param {URL} url The request URL.
+ * @returns {string|null} The duplicated key, or null when there are none.
+ */
+const findDuplicateGuardedKey = (url) => {
+  const seen = new Set();
+  for (const [key] of url.searchParams.entries()) {
+    if (!GUARDED_QUERY_KEYS.has(key)) {
+      continue;
+    }
+    if (seen.has(key)) {
+      return key;
+    }
+    seen.add(key);
+  }
+  return null;
+};
+
+/**
  * Minimal Vercel/Express-compatible req/res adapter around a Workers request.
  *
  * @param {Request} request The incoming Workers request.
@@ -75,6 +201,7 @@ const runHandler = async (request, handler) => {
 
   const headers = new Headers();
   let statusCode = 200;
+  /** @type {any} */
   let body = null;
 
   const res = {
@@ -117,6 +244,18 @@ const runHandler = async (request, handler) => {
 
   await handler(req, res);
 
+  // SEC-003: harden every SVG response against embedded markup execution.
+  const contentType = headers.get("Content-Type") || "";
+  if (contentType.includes("image/svg+xml")) {
+    headers.set("Content-Security-Policy", SVG_CSP);
+    headers.set("X-Content-Type-Options", "nosniff");
+  }
+
+  if (request.method === "HEAD") {
+    // Preserve status code and headers, but never send a body on HEAD.
+    return new Response(null, { status: statusCode, headers });
+  }
+
   return new Response(body, { status: statusCode, headers });
 };
 
@@ -131,7 +270,26 @@ export default {
   async fetch(request, env) {
     syncEnv(env);
 
+    // RVW-001: only read methods are ever valid for this service.
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method Not Allowed", {
+        status: 405,
+        headers: { Allow: "GET, HEAD" },
+      });
+    }
+
     const url = new URL(request.url);
+
+    // RVW-001: duplicated guarded keys could smuggle merged values past
+    // exact-match allowlists; reject them before any handler runs.
+    const duplicateKey = findDuplicateGuardedKey(url);
+    if (duplicateKey) {
+      return new Response(
+        `Bad Request: duplicate query parameter '${duplicateKey}'`,
+        { status: 400 },
+      );
+    }
+
     // Normalize trailing slashes: "/api/top-langs/" -> "/api/top-langs".
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -143,6 +301,28 @@ export default {
     const handler = ROUTES[path];
     if (!handler) {
       return new Response("Not found", { status: 404 });
+    }
+
+    // SEC-001: /api/gist fails closed unless GIST_WHITELIST allowlists the id.
+    if (path === "/api/gist") {
+      const denied = guardGistAccess(
+        env,
+        url.searchParams.get("id") ?? undefined,
+      );
+      if (denied) {
+        return denied;
+      }
+    }
+
+    // SEC-002: /api/wakatime api_domain is restricted before any outbound call.
+    if (path === "/api/wakatime") {
+      const denied = guardWakatimeDomain(
+        env,
+        url.searchParams.get("api_domain") ?? undefined,
+      );
+      if (denied) {
+        return denied;
+      }
     }
 
     try {

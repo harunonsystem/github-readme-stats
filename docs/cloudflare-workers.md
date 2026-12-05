@@ -14,6 +14,17 @@ rollback).
   - `/api`, `/api/top-langs`, `/api/pin`, `/api/gist`, `/api/wakatime`
     (trailing slash optional) → the matching `api/*.js` handler.
   - Everything else → `404`.
+- Only `GET` and `HEAD` are accepted; any other method returns
+  `405 Method Not Allowed` (`Allow: GET, HEAD`). `HEAD` responses preserve the
+  status code and headers of the equivalent `GET` but carry an empty body.
+  Duplicate `username` / `id` / `api_domain` / `border_radius` query keys are
+  rejected with `400 Bad Request` before any handler runs.
+- Every `image/svg+xml` response carries
+  `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`
+  and `X-Content-Type-Options: nosniff`, so a rendered card can never execute
+  markup even if upstream data is malicious. Untrusted WakaTime fields are
+  additionally XML-escaped in `src/cards/wakatime.js`, and `border_radius` is
+  coerced to a finite non-negative number in `src/common/Card.js`.
 - Axios is pinned to its `fetch` adapter in `worker.js`
   (`axios.defaults.adapter = "fetch"`); the default Node `http` adapter
   detection does not apply inside workerd.
@@ -33,6 +44,34 @@ existing `guardAccess` in `src/common/access.js` rejects any other `username`
 on `/api` and `/api/top-langs`, so the instance stays owner-only even without
 a Cloudflare WAF rule. Never commit tokens; GitHub PATs are secrets (below).
 
+**Important: `WHITELIST` restricts which usernames can be rendered — it does
+NOT authenticate callers.** Anyone on the internet can still request
+`username=harunonsystem` and every such request spends the owner's `PAT_1`
+rate-limit quota. Treat `WHITELIST` as a rendering restriction only, and pair
+it with:
+
+- a Cloudflare zone **Rate Limiting** rule (or WAF rule) on the Worker
+  hostname, and
+- non-trivial cache TTLs (`CACHE_SECONDS` / the per-endpoint defaults), so
+  repeat hits are served from the Cloudflare cache instead of the GitHub API.
+
+### `/api/gist` — closed by default
+
+`/api/gist` **fails closed**: unless `GIST_WHITELIST` is explicitly set to a
+non-empty comma-separated list of gist IDs, every request returns
+`403 Forbidden`. When configured, only listed IDs are served. This prevents
+arbitrary callers from burning `PAT_1` quota or enumerating non-public gist
+metadata readable by the token.
+
+### `/api/wakatime` — upstream host locked down
+
+The `api_domain` query parameter is restricted to `wakatime.com` by default
+(or to an explicit operator-configured `WAKATIME_ALLOWED_DOMAINS`
+comma-separated allowlist). Schemes, userinfo, ports, paths, IP literals, and
+non-allowlisted hosts are rejected with `400`/`403` before any outbound call,
+and the WakaTime fetcher never follows upstream redirects, so the endpoint
+cannot be abused as an SSRF oracle.
+
 ## One-time setup: secrets
 
 ```sh
@@ -42,7 +81,8 @@ npx wrangler secret put PAT_2
 ```
 
 Optional non-secret tuning can go into `vars` in `wrangler.jsonc`
-(`CACHE_SECONDS`, `EXCLUDE_REPO`, `GIST_WHITELIST`, ...).
+(`CACHE_SECONDS`, `EXCLUDE_REPO`, `GIST_WHITELIST`, `WAKATIME_ALLOWED_DOMAINS`,
+...).
 
 ## Verification (no production impact)
 

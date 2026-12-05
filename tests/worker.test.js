@@ -225,10 +225,39 @@ describe("Cloudflare Workers entrypoint", () => {
     expect(body).toContain("<svg");
   });
 
-  it("renders /api/gist", async () => {
+  it("rejects /api/gist with 403 when GIST_WHITELIST is unset (SEC-001)", async () => {
+    const res = await fetchWorker("/api/gist?id=abc123");
+
+    expect(res.status).toBe(403);
+  });
+
+  it("rejects /api/gist with 403 when GIST_WHITELIST is empty (SEC-001)", async () => {
+    const res = await worker.fetch(
+      new Request("https://example.com/api/gist?id=abc123"),
+      { ...OWNER_ENV, GIST_WHITELIST: "" },
+    );
+
+    expect(res.status).toBe(403);
+  });
+
+  it("rejects /api/gist ids outside GIST_WHITELIST with 403 (SEC-001)", async () => {
+    const res = await worker.fetch(
+      new Request("https://example.com/api/gist?id=abc123"),
+      { ...OWNER_ENV, GIST_WHITELIST: "other-id,another-id" },
+    );
+
+    expect(res.status).toBe(403);
+    // The upstream GitHub API must never be hit for a rejected id.
+    expect(mock.history.post.length).toBe(0);
+  });
+
+  it("renders /api/gist for a whitelisted id (SEC-001)", async () => {
     mock.onPost("https://api.github.com/graphql").reply(200, gist_data);
 
-    const res = await fetchWorker("/api/gist?id=abc123");
+    const res = await worker.fetch(
+      new Request("https://example.com/api/gist?id=abc123"),
+      { ...OWNER_ENV, GIST_WHITELIST: "abc123,def456" },
+    );
 
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Type")).toBe("image/svg+xml");
@@ -247,5 +276,253 @@ describe("Cloudflare Workers entrypoint", () => {
     expect(res.headers.get("Content-Type")).toBe("image/svg+xml");
     const body = await res.text();
     expect(body).toContain("<svg");
+  });
+
+  it("permits the explicit wakatime.com api_domain (SEC-002)", async () => {
+    mock
+      .onGet(
+        "https://wakatime.com/api/v1/users/harunonsystem/stats?is_including_today=true",
+      )
+      .reply(200, wakaTimeData);
+
+    const res = await fetchWorker(
+      "/api/wakatime?username=harunonsystem&api_domain=wakatime.com",
+    );
+
+    expect(res.status).toBe(200);
+  });
+
+  it.each([
+    "evil.example",
+    "wakatime.com.evil.example",
+    "https://wakatime.com",
+    "wakatime.com:443",
+    "user@wakatime.com",
+    "wakatime.com/evil",
+    "127.0.0.1",
+    "169.254.169.254",
+    "[::1]",
+    "evil%20example",
+  ])("rejects api_domain '%s' on /api/wakatime (SEC-002)", async (domain) => {
+    const res = await fetchWorker(
+      `/api/wakatime?username=harunonsystem&api_domain=${encodeURIComponent(domain)}`,
+    );
+
+    expect([400, 403]).toContain(res.status);
+    // No outbound WakaTime request may happen for rejected domains.
+    expect(mock.history.get.length).toBe(0);
+  });
+
+  it("rejects well-formed but non-allowlisted api_domain with 403 (SEC-002)", async () => {
+    const res = await fetchWorker(
+      "/api/wakatime?username=harunonsystem&api_domain=evil.example",
+    );
+
+    expect(res.status).toBe(403);
+  });
+
+  it("permits operator-configured WAKATIME_ALLOWED_DOMAINS entries (SEC-002)", async () => {
+    mock
+      .onGet(
+        "https://waka.example.com/api/v1/users/harunonsystem/stats?is_including_today=true",
+      )
+      .reply(200, wakaTimeData);
+
+    const res = await worker.fetch(
+      new Request(
+        "https://example.com/api/wakatime?username=harunonsystem&api_domain=waka.example.com",
+      ),
+      { ...OWNER_ENV, WAKATIME_ALLOWED_DOMAINS: "waka.example.com" },
+    );
+
+    expect(res.status).toBe(200);
+  });
+
+  it("rejects non-whitelisted usernames on /api/wakatime (SEC-002)", async () => {
+    const res = await fetchWorker("/api/wakatime?username=nottheowner");
+
+    const body = await res.text();
+    expect(body).toContain("This username is not whitelisted");
+    expect(mock.history.get.length).toBe(0);
+  });
+
+  it("does not follow upstream redirects in the WakaTime fetcher (SEC-002)", async () => {
+    mock
+      .onGet(
+        "https://wakatime.com/api/v1/users/harunonsystem/stats?is_including_today=true",
+      )
+      .reply(302, undefined, { Location: "https://evil.example/x" });
+
+    const res = await fetchWorker("/api/wakatime?username=harunonsystem");
+
+    // The redirect target must never be requested; the card renders an error.
+    expect(mock.history.get.length).toBe(1);
+    const body = await res.text();
+    expect(body).not.toContain("evil.example");
+  });
+
+  it("attaches CSP and nosniff headers to SVG responses (SEC-003)", async () => {
+    mock.onPost("https://api.github.com/graphql").reply(200, data_stats);
+
+    const res = await fetchWorker("/api?username=harunonsystem");
+
+    expect(res.headers.get("Content-Type")).toBe("image/svg+xml");
+    expect(res.headers.get("Content-Security-Policy")).toBe(
+      "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    );
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+  });
+
+  it("attaches CSP headers to SVG error cards as well (SEC-003)", async () => {
+    const res = await fetchWorker("/api?username=nottheowner");
+
+    expect(res.headers.get("Content-Type")).toBe("image/svg+xml");
+    expect(res.headers.get("Content-Security-Policy")).toBe(
+      "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    );
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+  });
+
+  it("neutralizes a malicious border_radius instead of injecting markup (SEC-003)", async () => {
+    mock.onPost("https://api.github.com/graphql").reply(200, data_stats);
+
+    const res = await fetchWorker(
+      "/api?username=harunonsystem&border_radius=4.5%22%3E%3Cscript%3Ealert(1)%3C/script%3E",
+    );
+
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).not.toContain("<script>");
+    expect(body).toContain('rx="4.5"');
+  });
+
+  it.each(["abc", "-5", "NaN", "Infinity", '" onload="alert(1)'])(
+    "falls back to the default radius for border_radius '%s' (SEC-003)",
+    async (radius) => {
+      mock.onPost("https://api.github.com/graphql").reply(200, data_stats);
+
+      const res = await fetchWorker(
+        `/api?username=harunonsystem&border_radius=${encodeURIComponent(radius)}`,
+      );
+
+      const body = await res.text();
+      expect(body).toContain('rx="4.5"');
+    },
+  );
+
+  it("keeps valid numeric border_radius values (SEC-003)", async () => {
+    mock.onPost("https://api.github.com/graphql").reply(200, data_stats);
+
+    const res = await fetchWorker(
+      "/api?username=harunonsystem&border_radius=10",
+    );
+
+    const body = await res.text();
+    expect(body).toContain('rx="10"');
+  });
+
+  it("XML-escapes untrusted WakaTime language fields in the SVG (SEC-003)", async () => {
+    const malicious = {
+      ...wakaTimeData,
+      data: {
+        ...wakaTimeData.data,
+        languages: [
+          {
+            name: '<script>alert("x")</script>',
+            text: '1 hr "evil" <b>',
+            hours: 1,
+            minutes: 0,
+            percent: 100,
+          },
+        ],
+      },
+    };
+    mock
+      .onGet(
+        "https://wakatime.com/api/v1/users/harunonsystem/stats?is_including_today=true",
+      )
+      .reply(200, malicious);
+
+    const res = await fetchWorker("/api/wakatime?username=harunonsystem");
+
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).not.toContain("<script>");
+    expect(body).not.toContain('"x"');
+    expect(body).toContain("&#60;script&#62;");
+    expect(body).toContain("&#34;");
+  });
+
+  it("rejects POST with 405 and Allow header (RVW-001)", async () => {
+    const res = await worker.fetch(
+      new Request("https://example.com/api?username=harunonsystem", {
+        method: "POST",
+      }),
+      OWNER_ENV,
+    );
+
+    expect(res.status).toBe(405);
+    expect(res.headers.get("Allow")).toBe("GET, HEAD");
+  });
+
+  it.each(["PUT", "DELETE", "PATCH", "OPTIONS"])(
+    "rejects %s with 405 (RVW-001)",
+    async (method) => {
+      const res = await worker.fetch(
+        new Request("https://example.com/api?username=harunonsystem", {
+          method,
+        }),
+        OWNER_ENV,
+      );
+
+      expect(res.status).toBe(405);
+      expect(res.headers.get("Allow")).toBe("GET, HEAD");
+    },
+  );
+
+  it("returns an empty body with preserved status and headers on HEAD (RVW-001)", async () => {
+    mock.onPost("https://api.github.com/graphql").reply(200, data_stats);
+
+    const res = await worker.fetch(
+      new Request("https://example.com/api?username=harunonsystem", {
+        method: "HEAD",
+      }),
+      OWNER_ENV,
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("image/svg+xml");
+    expect(res.headers.get("Cache-Control")).toContain("max-age=");
+    expect(res.headers.get("Content-Security-Policy")).toBe(
+      "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    );
+    const body = await res.text();
+    expect(body).toBe("");
+  });
+
+  it.each([
+    "/api?username=harunonsystem&username=other",
+    "/api/gist?id=abc&id=def",
+    "/api/wakatime?username=harunonsystem&api_domain=wakatime.com&api_domain=evil.example",
+    "/api?username=harunonsystem&border_radius=4&border_radius=5",
+  ])(
+    "rejects duplicate guarded query keys with 400: %s (RVW-001)",
+    async (path) => {
+      const res = await fetchWorker(path);
+
+      expect(res.status).toBe(400);
+      expect(mock.history.post.length).toBe(0);
+      expect(mock.history.get.length).toBe(0);
+    },
+  );
+
+  it("allows repeated non-guarded query keys (RVW-001)", async () => {
+    mock.onPost("https://api.github.com/graphql").reply(200, data_stats);
+
+    const res = await fetchWorker(
+      "/api?username=harunonsystem&hide=stars&hide=forks",
+    );
+
+    expect(res.status).toBe(200);
   });
 });
