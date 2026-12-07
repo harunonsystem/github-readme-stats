@@ -1,17 +1,11 @@
 {
   "name": "github-readme-stats",
-  "main": "worker.js",
-  // >= 2025-04-01 enables nodejs_compat_populate_process_env by default,
-  // so vars/secrets bindings are available through process.env at module
-  // init time (required by src/common/retryer.js and src/common/envs.js).
+  "main": "worker/src/index.ts",
   "compatibility_date": "2025-11-03",
-  "compatibility_flags": ["nodejs_compat"],
   // NOTE: no `routes` / `custom_domains` here on purpose. DNS cutover is a
   // separate, owner-approved step (see docs/cloudflare-workers.md).
   "vars": {
-    // Owner-only safeguard: only these usernames may be rendered through
-    // /api and /api/top-langs even without a Cloudflare WAF rule.
-    "WHITELIST": "harunonsystem",
+    "TARGET_USERNAME": "harunonsystem",
   },
   "observability": {
     "logs": {
