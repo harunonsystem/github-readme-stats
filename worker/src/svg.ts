@@ -133,7 +133,7 @@ export function renderStatsCard(
     },
     {
       label: "Total Commits:",
-      value: formatNumber(data.totalCommits),
+      value: `${formatNumber(data.totalCommits)}${data.commitsTruncated ? "+" : ""}`,
       iconPath: STAT_ICONS.commits,
     },
   ];

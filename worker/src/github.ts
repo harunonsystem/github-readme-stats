@@ -434,18 +434,18 @@ export async function fetchGitHubStats(
 
   const { baseUser, totalStars } = result;
   const collection = baseUser.contributionsCollection;
-  const publicRepoCommits = (
-    collection?.commitContributionsByRepository ?? []
-  ).reduce((sum, entry) => {
+  const commitRepos = collection?.commitContributionsByRepository ?? [];
+  const publicRepoCommits = commitRepos.reduce((sum, entry) => {
     if (entry?.repository?.isPrivate === false) {
       return sum + (entry.contributions?.totalCount ?? 0);
     }
     return sum;
   }, 0);
-  const totalCommits =
-    countPrivate && !usedFallback
-      ? (collection?.totalCommitContributions ?? 0)
-      : publicRepoCommits;
+  const usePublicRepoFilter = !countPrivate || usedFallback;
+  const commitsTruncated = usePublicRepoFilter && commitRepos.length >= 100;
+  const totalCommits = usePublicRepoFilter
+    ? publicRepoCommits
+    : (collection?.totalCommitContributions ?? 0);
   const rawRestricted = collection?.restrictedContributionsCount;
   const privateContribs =
     countPrivate && !usedFallback && typeof rawRestricted === "number"
@@ -457,6 +457,7 @@ export async function fetchGitHubStats(
     displayName: baseUser.name || baseUser.login || username,
     totalStars,
     totalCommits,
+    commitsTruncated,
     privateContribs,
     totalPRs: baseUser.pullRequests?.totalCount ?? 0,
     totalIssues:

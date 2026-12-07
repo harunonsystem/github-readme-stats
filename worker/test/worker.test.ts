@@ -498,7 +498,7 @@ describe("github-readme-stats custom worker", () => {
 
     // Seed stale entry in KV (within 4h..28h window)
     const staleKey =
-      "https://cache.internal/v1/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+      "https://cache.internal/v2/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
     const staleStoredAt = Date.now() - (FRESH_TTL_SEC + 60) * 1000;
     await kv.put(
       staleKey,
@@ -656,7 +656,7 @@ describe("github-readme-stats custom worker", () => {
     const kv = createMemoryKv();
     env.STATS_CACHE = kv;
     const key =
-      "https://cache.internal/v1/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+      "https://cache.internal/v2/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
     const t0 = Date.now() - 1000;
 
     writeToCache(key, "<svg>v1</svg>", env, ctx, cacheApi, t0);
@@ -908,7 +908,7 @@ describe("github-readme-stats custom worker", () => {
     // Upstream 5xx with stale cache -> 200 STALE
     const cacheApi = createMemoryCacheApi();
     const key =
-      "https://cache.internal/v1/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+      "https://cache.internal/v2/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
     const staleAt = Date.now() - (FRESH_TTL_SEC + 120) * 1000;
     await cacheApi.put(
       new Request(key, { method: "GET" }),
@@ -1182,7 +1182,7 @@ describe("github-readme-stats custom worker", () => {
     const { ctx, waitUntilPromises } = createCtx();
     const cacheApi = createMemoryCacheApi();
     const key =
-      "https://cache.internal/v1/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+      "https://cache.internal/v2/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
     const now = Date.now();
 
     // Fresh in Cache API only
@@ -1277,7 +1277,7 @@ describe("github-readme-stats custom worker", () => {
     };
     const { ctx, waitUntilPromises } = createCtx();
     const key =
-      "https://cache.internal/v1/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+      "https://cache.internal/v2/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
     const now = Date.now();
 
     // Fresh in KV only
@@ -1352,7 +1352,7 @@ describe("github-readme-stats custom worker", () => {
     assert.equal(expiredRes.headers.get("Cache-Control"), "no-store");
   });
 
-  // RVW-08 (3): Stale picked 1ms before 28h expires during failed refresh -> returns 503, not 200 STALE
+  // RVW-08 (3): Stale picked 1ms before 28h expires during failed refresh -> returns 503, not 200 STALE (deterministic clock)
   it("returns 503 instead of 200 STALE when stale candidate crosses 28h max age during failed refresh", async () => {
     const env: Env = {
       TARGET_USERNAME: "harunonsystem",
@@ -1360,9 +1360,9 @@ describe("github-readme-stats custom worker", () => {
     };
     const { ctx } = createCtx();
     const key =
-      "https://cache.internal/v1/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
-    // Set cachedAt so it is valid (stale) at read time, then crosses 28h while refresh fails
-    const cachedAt = Date.now() - MAX_CACHE_AGE_SEC * 1000 + 25;
+      "https://cache.internal/v2/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+    const cachedAt = 1_700_000_000_000;
+    let currentTime = cachedAt + MAX_CACHE_AGE_SEC * 1000 - 1; // 28h - 1ms (valid stale)
     writeToCache(
       key,
       "<svg>almost-expired-stale</svg>",
@@ -1377,8 +1377,9 @@ describe("github-readme-stats custom worker", () => {
       env,
       ctx,
       {
+        now: () => currentTime,
         fetchFn: async () => {
-          await new Promise((r) => setTimeout(r, 60));
+          currentTime = cachedAt + MAX_CACHE_AGE_SEC * 1000 + 1; // 28h + 1ms (expired)
           return new Response("upstream down", { status: 503 });
         },
       },
@@ -1466,7 +1467,7 @@ describe("github-readme-stats custom worker", () => {
     });
     let kvGetCount = 0;
     const key =
-      "https://cache.internal/v1/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+      "https://cache.internal/v2/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
     const stalePayload = JSON.stringify({
       svg: "<svg>old-stale</svg>",
       storedAt: Date.now() - 20 * 3600 * 1000,
@@ -1719,10 +1720,251 @@ describe("github-readme-stats custom worker", () => {
     assert.ok(langsSvg.includes('clipPath id="lang-col-1-clip"'));
     assert.ok(langsSvg.includes('clip-path="url(#lang-col-0-clip)"'));
     assert.ok(langsSvg.includes('clip-path="url(#lang-col-1-clip)"'));
+    const pctMatches = langsSvg.match(
+      /<text x="147" y="10" text-anchor="end" class="lang-name">50\.00%<\/text>/g,
+    );
+    assert.equal(pctMatches?.length, 2, "Both columns must render 50.00%");
+    assert.ok(langsSvg.includes('<g transform="translate(0, 0)">'));
+    assert.ok(langsSvg.includes('<g transform="translate(163, 0)">'));
     assert.ok(
-      langsSvg.includes('text-anchor="end" class="lang-name">50.00%</text>'),
+      langsSvg.includes('<rect x="15" y="-4" width="84" height="20"/>'),
     );
     assert.ok(!langsSvg.includes("Common Workflow Language"));
     assert.ok(!langsSvg.includes("GCC Machine Description"));
+  });
+
+  // Round 3 (SEC-03): v2 cache key ignores legacy v1 entries across memory, Cache API, and KV
+  it("ignores legacy v1 cache entries after v2 cache key generation upgrade", async () => {
+    const kv = createMemoryKv();
+    const cacheApi = createMemoryCacheApi();
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+      STATS_CACHE: kv,
+    };
+    const { ctx, waitUntilPromises } = createCtx();
+    const v1Key =
+      "https://cache.internal/v1/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+    writeToCache(
+      v1Key,
+      "<svg>legacy-v1-unfiltered</svg>",
+      env,
+      ctx,
+      cacheApi,
+      Date.now() - 1000,
+    );
+    await Promise.all(waitUntilPromises);
+
+    let graphqlCalls = 0;
+    const res = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        cacheApi,
+        fetchFn: async () => {
+          graphqlCalls++;
+          return new Response(JSON.stringify(makeStatsGraphQLResponse()), {
+            status: 200,
+          });
+        },
+      },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("X-Cache"), "MISS");
+    assert.equal(graphqlCalls, 1);
+    const body = await res.text();
+    assert.ok(!body.includes("legacy-v1-unfiltered"));
+  });
+
+  // Round 3 (RVW-02): Delayed lookup started 1ms before expiry returns after concurrent refresh, does not overwrite memory, next request is HIT
+  it("does not overwrite newer memory cache when delayed lookup finishes after concurrent refresh and serves HIT on next request", async () => {
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+    };
+    const { ctx } = createCtx();
+    const key =
+      "https://cache.internal/v2/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+    const t0 = 1_700_000_000_000;
+    const oldCachedAt = t0;
+    const almostExpiredNow = oldCachedAt + FRESH_TTL_SEC * 1000 - 1;
+
+    let releaseDelayedMatch!: () => void;
+    const delayedMatchGate = new Promise<void>((resolve) => {
+      releaseDelayedMatch = resolve;
+    });
+    let matchIdx = 0;
+    const cacheApi: CacheLike = {
+      async match(req: RequestInfo | URL): Promise<Response | undefined> {
+        const reqUrl =
+          typeof req === "string"
+            ? req
+            : req instanceof URL
+              ? req.href
+              : req.url;
+        if (reqUrl !== key) return undefined;
+        matchIdx++;
+        if (matchIdx === 1) {
+          await delayedMatchGate;
+        }
+        return new Response("<svg>old-v2-entry</svg>", {
+          status: 200,
+          headers: { "X-Cached-At": String(oldCachedAt) },
+        });
+      },
+      async put(): Promise<void> {},
+    };
+
+    let currentTime = almostExpiredNow;
+    let graphqlCalls = 0;
+    const fetchFn: typeof fetch = async () => {
+      graphqlCalls++;
+      return new Response(
+        JSON.stringify(makeStatsGraphQLResponse({ publicCommits: 777 })),
+        { status: 200 },
+      );
+    };
+
+    const req1 = handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        cacheApi,
+        fetchFn,
+        now: () => currentTime,
+      },
+    );
+
+    currentTime = oldCachedAt + FRESH_TTL_SEC * 1000 + 10_000;
+    const res2 = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        cacheApi,
+        fetchFn,
+        now: () => currentTime,
+      },
+    );
+    assert.equal(res2.status, 200);
+    assert.equal(res2.headers.get("X-Cache"), "MISS");
+    const svg2 = await res2.text();
+    assert.ok(svg2.includes(">777<"));
+    assert.equal(graphqlCalls, 1);
+
+    releaseDelayedMatch();
+    const res1 = await req1;
+    assert.equal(res1.status, 200);
+    assert.equal(res1.headers.get("X-Cache"), "HIT");
+    const svg1 = await res1.text();
+    assert.ok(svg1.includes(">777<"));
+
+    const res3 = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        cacheApi,
+        fetchFn,
+        now: () => currentTime,
+      },
+    );
+    assert.equal(res3.status, 200);
+    assert.equal(res3.headers.get("X-Cache"), "HIT");
+    assert.ok((await res3.text()).includes(">777<"));
+    assert.equal(graphqlCalls, 1);
+  });
+
+  // Round 3 (RVW-09): Expired (>28h) memory entry is skipped and 20h stale in KV/Cache API is served as 200 STALE
+  it("skips expired (>28h) memory entry and selects newest valid (20h) stale from Cache API / KV", async () => {
+    const kv = createMemoryKv();
+    const cacheApi = createMemoryCacheApi();
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+      STATS_CACHE: kv,
+    };
+    const { ctx, waitUntilPromises } = createCtx();
+    const key =
+      "https://cache.internal/v2/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+    const now = Date.now();
+
+    writeToCache(
+      key,
+      "<svg>expired-memory</svg>",
+      env,
+      ctx,
+      undefined,
+      now - (MAX_CACHE_AGE_SEC + 60) * 1000,
+    );
+    await Promise.all(waitUntilPromises);
+
+    await cacheApi.put(
+      new Request(key, { method: "GET" }),
+      new Response("<svg>stale-24h-cache-api</svg>", {
+        status: 200,
+        headers: {
+          "X-Cached-At": String(now - 24 * 3600 * 1000),
+        },
+      }),
+    );
+    const kvCachedAt = now - 20 * 3600 * 1000;
+    await kv.put(
+      key,
+      JSON.stringify({
+        svg: "<svg>stale-20h-kv</svg>",
+        storedAt: kvCachedAt,
+        cachedAt: kvCachedAt,
+        expiresAt: kvCachedAt + FRESH_TTL_SEC * 1000,
+      }),
+    );
+
+    const res = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        cacheApi,
+        fetchFn: async () => new Response("upstream down", { status: 503 }),
+      },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("X-Cache"), "STALE");
+    assert.equal(await res.text(), "<svg>stale-20h-kv</svg>");
+  });
+
+  // Round 3 (RVW-10): 100+ public repos fixture on count_private=false renders '+' lower-bound suffix
+  it("renders lower-bound '+' suffix for Total Commits when count_private=false hits 100-repo limit", async () => {
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+    };
+    const { ctx } = createCtx();
+    const hundredRepos = Array.from({ length: 100 }, () => ({
+      isPrivate: false,
+      totalCount: 12,
+    }));
+
+    const res = await handleRequest(
+      new Request("https://example.com/api?count_private=false"),
+      env,
+      ctx,
+      {
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify(
+              makeStatsGraphQLResponse({
+                commitRepos: hundredRepos,
+              }),
+            ),
+            { status: 200 },
+          ),
+      },
+    );
+    assert.equal(res.status, 200);
+    const svg = await res.text();
+    assert.ok(svg.includes(">1.2k+<"));
   });
 });

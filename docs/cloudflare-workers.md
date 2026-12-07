@@ -32,7 +32,7 @@ Worker は `GITHUB_TOKEN` を第一優先、`PAT_1` を互換フォールバッ�
 - **公開データ専用 PAT を必須運用境界とする理由**: GitHub GraphQL API の仕様上、トークンに `read:user` と非公開リポジトリ閲覧権限が付与されていると、`contributionsCollection.totalCommitContributions`、`pullRequests`、`issues`、`repositoriesContributedTo` にトークンから可視な private / internal リポジトリの件数が含まれ得ます（`totalCommitContributions` は常に公開限定ではありません）。そのため、本番・開発ともに **公開データ専用 PAT（Fine-grained PAT で Public Repositories の read-only のみ、または Classic PAT で `read:user` のみ。`repo` や非公開リポジトリ権限は一切付与しない）** の使用を必須とします。
 - **コード側の多層防御**:
   - `repositories(..., privacy: PUBLIC)` を Stats のスター数集計および Top Languages の言語構成集計で明示指定し、非公開リポジトリの言語構成・スター数を除外しています。
-  - `count_private=false` の場合は `restrictedContributionsCount` を要求せず、`commitContributionsByRepository(maxRepositories: 100)` から `repository.isPrivate === false` のリポジトリのみを合計して `Total Commits` に使用します（万一非公開リポ権限を持つトークンが誤設定されても、`count_private=false` で非公開コミットが混入しません）。
+  - `count_private=false` の場合は `restrictedContributionsCount` を要求せず、`commitContributionsByRepository(maxRepositories: 100)` から `repository.isPrivate === false` のリポジトリのみを合計して `Total Commits` に使用します（万一非公開リポ権限を持つトークンが誤設定されても、`count_private=false` で非公開コミットが混入しません）。なお返却リポジトリ数が上限 `100` に達した場合は下限値として `+` 付き（例: `100+`、`1.2k+`）で表示します。
   - `count_private=true` の場合は `totalCommitContributions`（トークンから可視なコミット）と `restrictedContributionsCount`（別行 `Private Contribs`）を使用します（PAT に権限がない場合は自動で公開クエリへフォールバックし、`Private Contribs` 行を省略します）。
 
 ```sh
@@ -49,11 +49,11 @@ GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
 
 ## 3. キャッシュ・任意 KV・レート制限の挙動
 
-- **正規化キャッシュキー**: エンドポイントと許可済みオプション（`username`, `show_icons`, `count_private`, `layout`, `theme`）のみでキャッシュキーを生成し、未知クエリや `?v=...` 等のキャッシュバスターを無視します。
+- **正規化キャッシュキーと世代管理 (`v2`)**: エンドポイントと許可済みオプション（`username`, `show_icons`, `count_private`, `layout`, `theme`）のみでキャッシュキーを生成し、未知クエリや `?v=...` 等のキャッシュバスターを無視します。旧版からの移行時に可視性未フィルタの古い SVG が配信されないようキャッシュキーを `v2` へ世代更新しており、旧 `v1` エントリ（isolate メモリ / Cache API / 任意 KV）は参照されず自然に失効します（即時消去が必要な場合は Cloudflare Cache Purge / KV 削除で無効化します）。
 - **通常応答**: `Cache-Control: public, max-age=14400, s-maxage=14400, stale-while-revalidate=86400` で配信し、`ctx.waitUntil` により `caches.default` へ保存します。
 - **任意 KV (`STATS_CACHE`)**: `wrangler.jsonc` には必須バインドを入れていません。KV を併用したい場合は Cloudflare 側で KV Namespace を作成し、`wrangler.jsonc` へ `kv_namespaces`（binding: `STATS_CACHE`）を追加すると stale フォールバック先として自動利用されます。
 - **レート制限・上流障害耐性**:
-  - GitHub API から `429` / `403`（`x-ratelimit-remaining: 0`）/ GraphQL `RATE_LIMITED` を検知すると、`x-ratelimit-reset` に基づき 60s〜3600s の範囲で isolate 内クールダウンを設定します。
+  - GitHub API から `429` / `403` / GraphQL `RATE_LIMITED` を検知すると isolate 内クールダウンを設定します。`x-ratelimit-reset` を参照するのは **primary 枯渇（`x-ratelimit-remaining: 0`）のときのみ** であり、secondary `403` や `x-ratelimit-remaining > 0` の `429` では `Retry-After` ヘッダ（`60s..3600s` クランプ）を優先し、`Retry-After` が無ければ既定の `60s` を使用します。
   - クールダウン中や上流 `5xx` / タイムアウト時は、stale キャッシュ（メモリ / Cache API / 任意 KV）があれば `200` + `X-Cache: STALE` + `Cache-Control: public, max-age=300` で配信し、README 表示を維持します。
   - stale キャッシュが存在しない場合のみ、`503 Service Unavailable`（`Cache-Control: no-store`、クールダウン中は `Retry-After` 付き）を返します。
 

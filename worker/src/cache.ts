@@ -38,6 +38,8 @@ export function clearMemoryCache(): void {
   memoryCache.clear();
 }
 
+const CACHE_KEY_VERSION = "v2";
+
 export function buildStatsCacheKey(
   username: string,
   showIcons: boolean,
@@ -50,7 +52,7 @@ export function buildStatsCacheKey(
     count_private: String(countPrivate),
     theme,
   });
-  return `https://cache.internal/v1/stats?${params.toString()}`;
+  return `https://cache.internal/${CACHE_KEY_VERSION}/stats?${params.toString()}`;
 }
 
 export function buildTopLangsCacheKey(
@@ -63,7 +65,7 @@ export function buildTopLangsCacheKey(
     layout,
     theme,
   });
-  return `https://cache.internal/v1/top-langs?${params.toString()}`;
+  return `https://cache.internal/${CACHE_KEY_VERSION}/top-langs?${params.toString()}`;
 }
 
 function getDefaultCache(): CacheLike | undefined {
@@ -96,24 +98,51 @@ export function readMemoryCache(
   };
 }
 
+function writeMemoryCache(cacheKey: string, record: CachedSvgRecord): boolean {
+  const existing = memoryCache.get(cacheKey);
+  const incomingAt = record.cachedAt ?? record.storedAt;
+  if (existing) {
+    const existingAt = existing.cachedAt ?? existing.storedAt;
+    if (existingAt >= incomingAt) {
+      return false;
+    }
+  }
+  memoryCache.set(cacheKey, record);
+  return true;
+}
+
+function pickNewerStale(
+  current: { svg: string; cachedAt: number } | null,
+  candidate: { svg: string; cachedAt: number },
+): { svg: string; cachedAt: number } {
+  if (!current || candidate.cachedAt > current.cachedAt) {
+    return candidate;
+  }
+  return current;
+}
+
 export async function readFromCache(
   cacheKey: string,
   env: Env,
   cacheApi: CacheLike | undefined = getDefaultCache(),
-  nowMs = Date.now(),
+  nowMsOrFn: number | (() => number) = Date.now,
 ): Promise<CacheLookupResult | null> {
+  const getNow = typeof nowMsOrFn === "function" ? nowMsOrFn : () => nowMsOrFn;
   let staleCandidate: { svg: string; cachedAt: number } | null = null;
 
   // 1. Isolate memory cache
   const mem = memoryCache.get(cacheKey);
   if (mem) {
     const cachedAt = mem.cachedAt ?? mem.storedAt;
-    const status = classifyCacheAge(cachedAt, nowMs);
+    const status = classifyCacheAge(cachedAt, getNow());
     if (status === "fresh") {
       return { svg: mem.svg, fresh: true, cachedAt };
     }
     if (status === "stale") {
-      staleCandidate = { svg: mem.svg, cachedAt };
+      staleCandidate = pickNewerStale(staleCandidate, {
+        svg: mem.svg,
+        cachedAt,
+      });
     } else {
       memoryCache.delete(cacheKey);
     }
@@ -128,9 +157,9 @@ export async function readFromCache(
       if (hit) {
         const svg = await hit.text();
         const storedAtHeader = Number(hit.headers.get("X-Cached-At") ?? "0");
-        const status = classifyCacheAge(storedAtHeader, nowMs);
+        const status = classifyCacheAge(storedAtHeader, getNow());
         if (status === "fresh") {
-          memoryCache.set(cacheKey, {
+          writeMemoryCache(cacheKey, {
             svg,
             storedAt: storedAtHeader,
             cachedAt: storedAtHeader,
@@ -138,8 +167,11 @@ export async function readFromCache(
           });
           return { svg, fresh: true, cachedAt: storedAtHeader };
         }
-        if (status === "stale" && !staleCandidate) {
-          staleCandidate = { svg, cachedAt: storedAtHeader };
+        if (status === "stale") {
+          staleCandidate = pickNewerStale(staleCandidate, {
+            svg,
+            cachedAt: storedAtHeader,
+          });
         }
       }
     } catch {
@@ -160,9 +192,9 @@ export async function readFromCache(
               : typeof parsed.storedAt === "number"
                 ? parsed.storedAt
                 : 0;
-          const status = classifyCacheAge(cachedAt, nowMs);
+          const status = classifyCacheAge(cachedAt, getNow());
           if (status === "fresh") {
-            memoryCache.set(cacheKey, {
+            writeMemoryCache(cacheKey, {
               svg: parsed.svg,
               storedAt: cachedAt,
               cachedAt,
@@ -170,8 +202,11 @@ export async function readFromCache(
             });
             return { svg: parsed.svg, fresh: true, cachedAt };
           }
-          if (status === "stale" && !staleCandidate) {
-            staleCandidate = { svg: parsed.svg, cachedAt };
+          if (status === "stale") {
+            staleCandidate = pickNewerStale(staleCandidate, {
+              svg: parsed.svg,
+              cachedAt,
+            });
           }
         }
       }
@@ -206,7 +241,7 @@ export function writeToCache(
     expiresAt: nowMs + FRESH_TTL_SEC * 1000,
   };
 
-  memoryCache.set(cacheKey, record);
+  writeMemoryCache(cacheKey, record);
 
   if (cacheApi) {
     const cacheResp = new Response(svg, {
