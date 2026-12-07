@@ -19,21 +19,18 @@ describe("Test calculateRank", () => {
   });
 
   it("beginner user gets B- rank", () => {
-    // Compare with precision tolerance: the exact floating-point result of
-    // the exponential score calculation differs in the last bits across
-    // Node/V8 versions.
-    const rank = calculateRank({
-      all_commits: false,
-      commits: 125,
-      prs: 25,
-      issues: 10,
-      reviews: 5,
-      repos: 0,
-      stars: 25,
-      followers: 5,
-    });
-    expect(rank.level).toBe("B-");
-    expect(rank.percentile).toBeCloseTo(65.02918514848255, 10);
+    expect(
+      calculateRank({
+        all_commits: false,
+        commits: 125,
+        prs: 25,
+        issues: 10,
+        reviews: 5,
+        repos: 0,
+        stars: 25,
+        followers: 5,
+      }),
+    ).toStrictEqual({ level: "B-", percentile: 65.02918514848255 });
   });
 
   it("median user gets B+ rank", () => {

@@ -1,110 +1,73 @@
-# Cloudflare Workers deployment
+# Cloudflare Workers 運用ガイド（軽量自作 Worker）
 
-This repository can run as a Cloudflare Worker (`worker.js` + `wrangler.jsonc`)
-in addition to the existing Vercel deployment (`vercel.json` is kept intact for
-rollback).
+`harunonsystem/github-readme-stats` の Cloudflare Workers 版は、`harunonsystem` プロフィール README で使用している 2 カードのみを提供する軽量・ゼロ依存 TypeScript Worker です。
 
-## Architecture
+> **稼働中の Vercel 本番保護**: `vercel.json`、`api/*.js`、`package.json` / `package-lock.json`、および既存の `src/`・`tests/` は Vercel 本番環境の継続稼働およびロールバック用に無変更のまま保持されています。
 
-- `worker.js` is the Workers entrypoint. It adapts the Workers `fetch` API into
-  the Node/Vercel-style `req`/`res` interface the existing `api/*.js` handlers
-  expect, so the handlers run unmodified.
-  - `/` → `308` redirect to `https://github.com/anuraghazra/github-readme-stats`
-    (mirrors `vercel.json`).
-  - `/api`, `/api/top-langs`, `/api/pin`, `/api/gist`, `/api/wakatime`
-    (trailing slash optional) → the matching `api/*.js` handler.
-  - Everything else → `404`.
-- Only `GET` and `HEAD` are accepted; any other method returns
-  `405 Method Not Allowed` (`Allow: GET, HEAD`). `HEAD` responses preserve the
-  status code and headers of the equivalent `GET` but carry an empty body.
-  Duplicate `username` / `id` / `api_domain` / `border_radius` query keys are
-  rejected with `400 Bad Request` before any handler runs.
-- Every `image/svg+xml` response carries
-  `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`
-  and `X-Content-Type-Options: nosniff`, so a rendered card can never execute
-  markup even if upstream data is malicious. Untrusted WakaTime fields are
-  additionally XML-escaped in `src/cards/wakatime.js`, and `border_radius` is
-  coerced to a finite non-negative number in `src/common/Card.js`.
-- Axios is pinned to its `fetch` adapter in `worker.js`
-  (`axios.defaults.adapter = "fetch"`); the default Node `http` adapter
-  detection does not apply inside workerd.
-- `wrangler.jsonc` sets `compatibility_date` to 2025-11-03, which is after
-  2025-04-01, so `nodejs_compat_populate_process_env` is on by default:
-  vars/secrets bindings are visible through `process.env` at module evaluation
-  time. This is required because `src/common/retryer.js` (PAT count) and
-  `src/common/envs.js` (`WHITELIST`) read `process.env` once at import time.
-- `src/cards/gist.js` / `src/cards/wakatime.js` load `languageColors.json` via
-  a JSON import attribute (`with { type: "json" }`); the old `createRequire`
-  workaround cannot work inside Workers (no filesystem).
+## 1. 構成
 
-## Owner-only access control
+- `wrangler.jsonc`: Worker 名 `github-readme-stats`、エントリポイント `worker/src/index.ts`、`TARGET_USERNAME=harunonsystem`（`nodejs_compat` 不使用、`routes` / `custom_domains` 未設定）。
+- `worker/src/index.ts`: HTTP ルーティング、セキュリティ境界（メソッド制限・`HEAD` 空ボディ・重複制御クエリ拒否・`username` 許可リスト・SVG セキュリティヘッダー）。
+- `worker/src/github.ts`: GitHub GraphQL API クライアント（`fetch` + `redirect: "error"` + `AbortSignal.timeout(8000)`、ページネーション上限 5、レート制限クールダウン）。
+- `worker/src/svg.ts`: `merko` テーマ対応の Stats Card / Top Languages Card / エラー SVG レンダラ（XML エスケープ、カラーコード検証）。
+- `worker/src/cache.ts`: 正規化キャッシュキーによる 3 層キャッシュ（isolate メモリ + Cloudflare Cache API `caches.default` + 任意の `STATS_CACHE` KV）。
+- `worker/test/worker.test.ts`: Node 標準テストランナー（`node --test`）によるユニットテスト。
 
-`wrangler.jsonc` sets the non-secret var `WHITELIST: "harunonsystem"`. The
-existing `guardAccess` in `src/common/access.js` rejects any other `username`
-on `/api` and `/api/top-langs`, so the instance stays owner-only even without
-a Cloudflare WAF rule. Never commit tokens; GitHub PATs are secrets (below).
+### 提供エンドポイント
 
-**Important: `WHITELIST` restricts which usernames can be rendered — it does
-NOT authenticate callers.** Anyone on the internet can still request
-`username=harunonsystem` and every such request spends the owner's `PAT_1`
-rate-limit quota. Treat `WHITELIST` as a rendering restriction only, and pair
-it with:
+| パス | メソッド | 動作 |
+| --- | --- | --- |
+| `/api`, `/api/` | `GET`, `HEAD` | GitHub Stats Card SVG（`show_icons`, `count_private`, `theme=merko`） |
+| `/api/top-langs`, `/api/top-langs/` | `GET`, `HEAD` | Top Languages Card SVG（`layout=compact`, `theme=merko`） |
+| `/healthz` | `GET`, `HEAD` | GitHub API を呼ばない軽量 `200 OK` |
+| `/` | `GET`, `HEAD` | `308` で `https://github.com/harunonsystem` へリダイレクト |
+| その他すべて | `GET`, `HEAD` | `404 Not Found` |
 
-- a Cloudflare zone **Rate Limiting** rule (or WAF rule) on the Worker
-  hostname, and
-- non-trivial cache TTLs (`CACHE_SECONDS` / the per-endpoint defaults), so
-  repeat hits are served from the Cloudflare cache instead of the GitHub API.
+## 2. Secret 設定手順
 
-### `/api/gist` — closed by default
-
-`/api/gist` **fails closed**: unless `GIST_WHITELIST` is explicitly set to a
-non-empty comma-separated list of gist IDs, every request returns
-`403 Forbidden`. When configured, only listed IDs are served. This prevents
-arbitrary callers from burning `PAT_1` quota or enumerating non-public gist
-metadata readable by the token.
-
-### `/api/wakatime` — upstream host locked down
-
-The `api_domain` query parameter is restricted to `wakatime.com` by default
-(or to an explicit operator-configured `WAKATIME_ALLOWED_DOMAINS`
-comma-separated allowlist). Schemes, userinfo, ports, paths, IP literals, and
-non-allowlisted hosts are rejected with `400`/`403` before any outbound call,
-and the WakaTime fetcher never follows upstream redirects, so the endpoint
-cannot be abused as an SSRF oracle.
-
-## One-time setup: secrets
+Worker は `GITHUB_TOKEN` を第一優先、`PAT_1` を互換フォールバックとして参照します。
 
 ```sh
-npx wrangler secret put PAT_1   # paste a fine-grained/classic GitHub PAT
-# optional additional tokens increase rate-limit resilience:
-npx wrangler secret put PAT_2
+npx wrangler secret put GITHUB_TOKEN
 ```
 
-Optional non-secret tuning can go into `vars` in `wrangler.jsonc`
-(`CACHE_SECONDS`, `EXCLUDE_REPO`, `GIST_WHITELIST`, `WAKATIME_ALLOWED_DOMAINS`,
-...).
+ローカル開発（`npx wrangler dev`）時はリポジトリ直下に `.dev.vars`（`.gitignore` 済み）を作成して設定します:
 
-## Verification (no production impact)
-
-```sh
-npm test                        # unit/integration tests incl. tests/worker.test.js
-npx wrangler deploy --dry-run   # bundle build check
-npx wrangler dev                # local smoke test on http://localhost:8787
+```ini
+GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
 ```
 
-## Deploy (owner-approved steps)
+トークンが未設定の場合、Secrets を露出しない安全なエラー SVG とともに `500`（`Cache-Control: no-store`）を返します。
 
-1. Dry-run first: `npx wrangler deploy --dry-run`
-2. Deploy to workers.dev only (no custom domain is configured in
-   `wrangler.jsonc` — this is intentional so an accidental deploy cannot
-   hijack live DNS):
+## 3. キャッシュ・任意 KV・レート制限の挙動
 
+- **正規化キャッシュキー**: エンドポイントと許可済みオプション（`username`, `show_icons`, `count_private`, `layout`, `theme`）のみでキャッシュキーを生成し、未知クエリや `?v=...` 等のキャッシュバスターを無視します。
+- **通常応答**: `Cache-Control: public, max-age=14400, s-maxage=14400, stale-while-revalidate=86400` で配信し、`ctx.waitUntil` により `caches.default` へ保存します。
+- **任意 KV (`STATS_CACHE`)**: `wrangler.jsonc` には必須バインドを入れていません。KV を併用したい場合は Cloudflare 側で KV Namespace を作成し、`wrangler.jsonc` へ `kv_namespaces`（binding: `STATS_CACHE`）を追加すると stale フォールバック先として自動利用されます。
+- **レート制限・上流障害耐性**:
+  - GitHub API から `429` / `403`（`x-ratelimit-remaining: 0`）/ GraphQL `RATE_LIMITED` を検知すると、`x-ratelimit-reset` に基づき 60s〜3600s の範囲で isolate 内クールダウンを設定します。
+  - クールダウン中や上流 `5xx` / タイムアウト時は、stale キャッシュ（メモリ / Cache API / 任意 KV）があれば `200` + `X-Cache: STALE` + `Cache-Control: public, max-age=300` で配信し、README 表示を維持します。
+  - stale キャッシュが存在しない場合のみ、`503 Service Unavailable`（`Cache-Control: no-store`、クールダウン中は `Retry-After` 付き）を返します。
+
+## 4. デプロイ・独自ドメイン切替手順
+
+1. テストとビルド確認:
+   ```sh
+   node --test worker/test/worker.test.ts
+   npx wrangler deploy --dry-run
+   ```
+2. Worker デプロイ（初回は `workers.dev` で疎通確認）:
    ```sh
    npx wrangler deploy
    ```
+3. 独自ドメイン切替:
+   - Cloudflare Dashboard の Workers & Pages → `github-readme-stats` → Settings → Domains & Routes から対象ドメインを追加、または `wrangler.jsonc` に `routes` / `custom_domains` を設定して再デプロイします。
+   - `/healthz`、`/api?username=harunonsystem&show_icons=true&count_private=true&theme=merko`、`/api/top-langs/?username=harunonsystem&layout=compact&theme=merko` の応答と `X-Cache` / CSP ヘッダーを確認します。
 
-3. Verify `https://github-readme-stats.<subdomain>.workers.dev/api?username=harunonsystem`.
-4. DNS cutover (separate, guarded step): attach the Custom Domain in the
-   Cloudflare dashboard or add `routes` to `wrangler.jsonc` in a dedicated PR,
-   then move DNS off Vercel. Only after the cutover is verified should
-   `vercel.json` and the Vercel project be retired (Phase 4 cleanup).
+## 5. Phase 4: 旧 fork / Vercel ファイル撤去手順
+
+Cloudflare Workers への独自ドメイン切替および十分な安定稼働確認が完了した後にのみ、別 PR で実施します:
+
+1. Vercel 側の GitHub App 連携・プロジェクト設定を停止またはアーカイブする。
+2. `vercel.json`、`api/`、旧 `src/`、`tests/`、および不要な root `package.json` 依存（`axios`, `express` 等）を削除する。
+3. CI ワークフロー（`.github/workflows/`）を Worker テスト（`node --test worker/test/worker.test.ts`）および `wrangler deploy --dry-run` 中心へ整理する。
