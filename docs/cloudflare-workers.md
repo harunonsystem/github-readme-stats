@@ -23,9 +23,17 @@
 | `/` | `GET`, `HEAD` | `308` で `https://github.com/harunonsystem` へリダイレクト |
 | その他すべて | `GET`, `HEAD` | `404 Not Found` |
 
-## 2. Secret 設定手順
+## 2. Secret 設定手順・公開範囲方針
 
 Worker は `GITHUB_TOKEN` を第一優先、`PAT_1` を互換フォールバックとして参照します。
+
+### 公開範囲と最小権限 PAT 方針
+
+- **リポジトリデータの公開範囲**: Stats のスター数集計および Top Languages の言語構成集計は、GraphQL クエリで `privacy: PUBLIC` を明示指定しており、**公開リポジトリのみ**を対象とします。仮に private repo を読める PAT を設定しても、非公開リポジトリの言語構成やスター数は公開 SVG に集計・露出されません。
+- **`Total Commits` と `Private Contribs` の分離**:
+  - `Total Commits`: 公開コミット数（`totalCommitContributions`）のみを集計・表示します。
+  - `Private Contribs`: `count_private=true` かつ GraphQL で `restrictedContributionsCount` を取得できた場合のみ、別行 `Private Contribs` として表示します（PAT に権限がない場合は自動で公開クエリへフォールバックし、この行を省略します）。
+- **最小権限 PAT の推奨**: 公開プロフィール用途のみであれば、Fine-grained PAT は公開情報のみの最小権限（または Classic PAT の `public_repo` のみ、もしくは `read:user` なし）で運用できます。`count_private=true` で非公開コントリビューション件数も表示したい場合のみ、`read:user` 等の最小権限を付与してください。
 
 ```sh
 npx wrangler secret put GITHUB_TOKEN

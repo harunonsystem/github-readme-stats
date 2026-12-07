@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
-import { clearMemoryCache } from "../src/cache.ts";
+import {
+  clearMemoryCache,
+  FRESH_TTL_SEC,
+  MAX_CACHE_AGE_SEC,
+  readFromCache,
+  writeToCache,
+} from "../src/cache.ts";
 import { resetRateLimitCooldown } from "../src/github.ts";
-import { handleRequest } from "../src/index.ts";
+import { clearInFlight, handleRequest } from "../src/index.ts";
 import type {
   CacheLike,
   Env,
@@ -144,6 +150,7 @@ function assertBasicValidSvg(svg: string) {
 describe("github-readme-stats custom worker", () => {
   beforeEach(() => {
     clearMemoryCache();
+    clearInFlight();
     resetRateLimitCooldown();
   });
 
@@ -180,7 +187,10 @@ describe("github-readme-stats custom worker", () => {
     assert.ok(svg.includes("Total Stars Earned:"));
     assert.ok(svg.includes("15"));
     assert.ok(svg.includes("Total Commits:"));
-    assert.ok(svg.includes("150")); // 120 + 30
+    assert.ok(svg.includes(">120<"));
+    assert.ok(svg.includes("Private Contribs:"));
+    assert.ok(svg.includes(">30<"));
+    assert.ok(svg.includes('height="220"'));
     assert.ok(svg.includes("Total PRs:"));
     assert.ok(svg.includes("42"));
     assert.ok(svg.includes("Total Issues:"));
@@ -201,7 +211,9 @@ describe("github-readme-stats custom worker", () => {
     assert.equal(resNoIcons.status, 200);
     const svgNoIcons = await resNoIcons.text();
     assert.ok(!svgNoIcons.includes("<path "));
-    assert.ok(svgNoIcons.includes("120")); // private commits excluded
+    assert.ok(!svgNoIcons.includes("Private Contribs:"));
+    assert.ok(svgNoIcons.includes('height="195"'));
+    assert.ok(svgNoIcons.includes(">120<"));
   });
 
   it("renders Top Languages Card SVG on /api/top-langs and /api/top-langs/ with color validation and fallback", async () => {
@@ -470,15 +482,17 @@ describe("github-readme-stats custom worker", () => {
     const kv = createMemoryKv();
     env.STATS_CACHE = kv;
 
-    // Seed stale entry in KV (expired)
+    // Seed stale entry in KV (within 4h..28h window)
     const staleKey =
       "https://cache.internal/v1/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+    const staleStoredAt = Date.now() - (FRESH_TTL_SEC + 60) * 1000;
     await kv.put(
       staleKey,
       JSON.stringify({
         svg: "<svg>stale</svg>",
-        storedAt: 1000,
-        expiresAt: 2000,
+        storedAt: staleStoredAt,
+        cachedAt: staleStoredAt,
+        expiresAt: staleStoredAt + FRESH_TTL_SEC * 1000,
       }),
     );
 
@@ -568,5 +582,575 @@ describe("github-readme-stats custom worker", () => {
     );
     assert.equal(primaryRes.status, 200);
     assert.equal(seenAuthHeaders[1], "bearer ghp_primary");
+  });
+
+  it("includes privacy: PUBLIC in both Stats and Top Languages GraphQL queries", async () => {
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+    };
+    const { ctx } = createCtx();
+    const capturedQueries: string[] = [];
+
+    const fetchFn: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+      const q = body.query ?? "";
+      capturedQueries.push(q);
+      if (q.includes("userStats")) {
+        return new Response(JSON.stringify(makeStatsGraphQLResponse()), {
+          status: 200,
+        });
+      }
+      return new Response(
+        JSON.stringify(
+          makeTopLangsGraphQLResponse([
+            [{ name: "TypeScript", size: 100, color: "#3178c6" }],
+          ]),
+        ),
+        { status: 200 },
+      );
+    };
+
+    const statsRes = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      { fetchFn },
+    );
+    assert.equal(statsRes.status, 200);
+
+    const langsRes = await handleRequest(
+      new Request("https://example.com/api/top-langs"),
+      env,
+      ctx,
+      { fetchFn },
+    );
+    assert.equal(langsRes.status, 200);
+
+    assert.equal(capturedQueries.length, 2);
+    assert.ok(capturedQueries[0].includes("privacy: PUBLIC"));
+    assert.ok(capturedQueries[1].includes("privacy: PUBLIC"));
+  });
+
+  it("enforces unified 4h fresh / 28h max-age across memory, Cache API, and KV, and strips X-Cached-At", async () => {
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+    };
+    const { ctx, waitUntilPromises } = createCtx();
+    const cacheApi = createMemoryCacheApi();
+    const kv = createMemoryKv();
+    env.STATS_CACHE = kv;
+    const key =
+      "https://cache.internal/v1/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+    const t0 = Date.now() - 1000;
+
+    writeToCache(key, "<svg>v1</svg>", env, ctx, cacheApi, t0);
+    await Promise.all(waitUntilPromises);
+
+    // Cache API response must store max-age=100800 and X-Cached-At
+    const storedResp = cacheApi.store.get(key);
+    assert.ok(storedResp);
+    assert.equal(
+      storedResp.headers.get("Cache-Control"),
+      "public, max-age=100800",
+    );
+    assert.equal(storedResp.headers.get("X-Cached-At"), String(t0));
+
+    // Client response on HIT must NOT expose X-Cached-At
+    const hitRes = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      { cacheApi },
+    );
+    assert.equal(hitRes.status, 200);
+    assert.equal(hitRes.headers.get("X-Cache"), "HIT");
+    assert.equal(hitRes.headers.get("X-Cached-At"), null);
+
+    // Memory: within 4h -> fresh; 4h..28h -> stale; >28h -> null (expired)
+    assert.deepEqual(
+      await readFromCache(key, env, cacheApi, t0 + FRESH_TTL_SEC * 1000),
+      { svg: "<svg>v1</svg>", fresh: true },
+    );
+    assert.deepEqual(
+      await readFromCache(key, env, cacheApi, t0 + (FRESH_TTL_SEC + 1) * 1000),
+      { svg: "<svg>v1</svg>", fresh: false },
+    );
+    assert.deepEqual(
+      await readFromCache(key, env, cacheApi, t0 + MAX_CACHE_AGE_SEC * 1000),
+      { svg: "<svg>v1</svg>", fresh: false },
+    );
+
+    // >28h: expired in memory, Cache API, AND KV
+    assert.equal(
+      await readFromCache(
+        key,
+        env,
+        cacheApi,
+        t0 + (MAX_CACHE_AGE_SEC + 1) * 1000,
+      ),
+      null,
+    );
+
+    // Clear memory and check Cache API only at >28h
+    clearMemoryCache();
+    env.STATS_CACHE = undefined;
+    assert.equal(
+      await readFromCache(
+        key,
+        env,
+        cacheApi,
+        t0 + (MAX_CACHE_AGE_SEC + 1) * 1000,
+      ),
+      null,
+    );
+
+    // Check KV only at >28h
+    clearMemoryCache();
+    env.STATS_CACHE = kv;
+    assert.equal(
+      await readFromCache(
+        key,
+        env,
+        undefined,
+        t0 + (MAX_CACHE_AGE_SEC + 1) * 1000,
+      ),
+      null,
+    );
+  });
+
+  it("coalesces concurrent cold requests for the same normalized key into 1 GraphQL call", async () => {
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+    };
+    const { ctx, waitUntilPromises } = createCtx();
+    const cacheApi = createMemoryCacheApi();
+    let fetchCount = 0;
+
+    const fetchFn: typeof fetch = async () => {
+      fetchCount++;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return new Response(JSON.stringify(makeStatsGraphQLResponse()), {
+        status: 200,
+      });
+    };
+
+    const [res1, res2] = await Promise.all([
+      handleRequest(new Request("https://example.com/api?v=1"), env, ctx, {
+        fetchFn,
+        cacheApi,
+      }),
+      handleRequest(
+        new Request("https://example.com/api/?show_icons=true&v=2"),
+        env,
+        ctx,
+        { fetchFn, cacheApi },
+      ),
+    ]);
+    await Promise.all(waitUntilPromises);
+
+    assert.equal(fetchCount, 1);
+    assert.equal(res1.status, 200);
+    assert.equal(res2.status, 200);
+    const [svg1, svg2] = await Promise.all([res1.text(), res2.text()]);
+    assertBasicValidSvg(svg1);
+    assertBasicValidSvg(svg2);
+    assert.equal(svg1, svg2);
+  });
+
+  it("handles secondary rate limits, Retry-After precedence, primary reset, and GraphQL RATE_LIMITED", async () => {
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+    };
+    const { ctx } = createCtx();
+
+    // 1. 403 + remaining > 0 + Retry-After: 120 -> 120s cooldown
+    const res403Sec = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        fetchFn: async () =>
+          new Response("secondary rate limit", {
+            status: 403,
+            headers: {
+              "x-ratelimit-remaining": "4999",
+              "retry-after": "120",
+            },
+          }),
+      },
+    );
+    assert.equal(res403Sec.status, 503);
+    assert.equal(res403Sec.headers.get("Retry-After"), "120");
+
+    // 2. 429 + Retry-After: 180 + x-ratelimit-reset: 3500s later -> prefers Retry-After (180s)
+    clearMemoryCache();
+    resetRateLimitCooldown();
+    const farReset = Math.floor(Date.now() / 1000) + 3500;
+    const res429 = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        fetchFn: async () =>
+          new Response("too many requests", {
+            status: 429,
+            headers: {
+              "x-ratelimit-remaining": "100",
+              "retry-after": "180",
+              "x-ratelimit-reset": String(farReset),
+            },
+          }),
+      },
+    );
+    assert.equal(res429.status, 503);
+    assert.equal(res429.headers.get("Retry-After"), "180");
+
+    // 3. Primary depletion (remaining=0) -> uses x-ratelimit-reset
+    clearMemoryCache();
+    resetRateLimitCooldown();
+    const primaryReset = Math.floor(Date.now() / 1000) + 900;
+    const resPrimary = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        fetchFn: async () =>
+          new Response("rate limit exceeded", {
+            status: 403,
+            headers: {
+              "x-ratelimit-remaining": "0",
+              "retry-after": "60",
+              "x-ratelimit-reset": String(primaryReset),
+            },
+          }),
+      },
+    );
+    assert.equal(resPrimary.status, 503);
+    const primaryRetry = Number(resPrimary.headers.get("Retry-After"));
+    assert.ok(primaryRetry >= 895 && primaryRetry <= 901);
+
+    // 4. GraphQL RATE_LIMITED
+    clearMemoryCache();
+    resetRateLimitCooldown();
+    const resGqlRate = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              errors: [
+                { type: "RATE_LIMITED", message: "API rate limit exceeded" },
+              ],
+            }),
+            { status: 200, headers: { "retry-after": "90" } },
+          ),
+      },
+    );
+    assert.equal(resGqlRate.status, 503);
+    assert.equal(resGqlRate.headers.get("Retry-After"), "90");
+  });
+
+  it("returns Retry-After: 60 and Cache-Control: no-store on non-rate-limit 503, and falls back to stale on 5xx/timeout", async () => {
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+    };
+    const { ctx } = createCtx();
+
+    // Non-rate-limit 503 (upstream 500, no stale)
+    const errRes = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        fetchFn: async () => new Response("server error", { status: 500 }),
+      },
+    );
+    assert.equal(errRes.status, 503);
+    assert.equal(errRes.headers.get("Retry-After"), "60");
+    assert.equal(errRes.headers.get("Cache-Control"), "no-store");
+
+    // Non-rate-limit 503 (network/timeout, no stale)
+    const timeoutRes = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        fetchFn: async () => {
+          throw new DOMException("Timed out", "TimeoutError");
+        },
+      },
+    );
+    assert.equal(timeoutRes.status, 503);
+    assert.equal(timeoutRes.headers.get("Retry-After"), "60");
+    assert.equal(timeoutRes.headers.get("Cache-Control"), "no-store");
+
+    // Upstream 5xx with stale cache -> 200 STALE
+    const cacheApi = createMemoryCacheApi();
+    const key =
+      "https://cache.internal/v1/stats?username=harunonsystem&show_icons=true&count_private=true&theme=merko";
+    const staleAt = Date.now() - (FRESH_TTL_SEC + 120) * 1000;
+    await cacheApi.put(
+      new Request(key, { method: "GET" }),
+      new Response("<svg>stale-5xx</svg>", {
+        status: 200,
+        headers: {
+          "Content-Type": "image/svg+xml; charset=utf-8",
+          "Cache-Control": "public, max-age=100800",
+          "X-Cached-At": String(staleAt),
+        },
+      }),
+    );
+
+    const staleRes = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        cacheApi,
+        fetchFn: async () => new Response("bad gateway", { status: 502 }),
+      },
+    );
+    assert.equal(staleRes.status, 200);
+    assert.equal(staleRes.headers.get("X-Cache"), "STALE");
+    assert.equal(await staleRes.text(), "<svg>stale-5xx</svg>");
+  });
+
+  it("rejects partial GraphQL errors for languages/repos and falls back once when restrictedContributionsCount is denied", async () => {
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+    };
+    const { ctx } = createCtx();
+    const cacheApi = createMemoryCacheApi();
+
+    // 1. Top Langs partial error -> must NOT cache "No language data available" as 4h HIT; returns 503
+    const langsErrRes = await handleRequest(
+      new Request("https://example.com/api/top-langs"),
+      env,
+      ctx,
+      {
+        cacheApi,
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              data: {
+                user: {
+                  repositories: {
+                    nodes: [],
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                  },
+                },
+              },
+              errors: [
+                {
+                  type: "FORBIDDEN",
+                  message: "Resource not accessible",
+                  path: ["user", "repositories"],
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+    assert.equal(langsErrRes.status, 503);
+    assert.equal(langsErrRes.headers.get("Cache-Control"), "no-store");
+
+    // 2. count_private=true with user: null + FORBIDDEN -> retries once without restrictedContributionsCount
+    let callNum = 0;
+    const seenQueries: string[] = [];
+    const fallbackRes = await handleRequest(
+      new Request("https://example.com/api?count_private=true"),
+      env,
+      ctx,
+      {
+        fetchFn: async (_input, init) => {
+          callNum++;
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            query?: string;
+          };
+          const q = body.query ?? "";
+          seenQueries.push(q);
+          if (callNum === 1) {
+            return new Response(
+              JSON.stringify({
+                data: { user: null },
+                errors: [
+                  {
+                    type: "FORBIDDEN",
+                    message: "Resource not accessible by personal access token",
+                    path: [
+                      "user",
+                      "contributionsCollection",
+                      "restrictedContributionsCount",
+                    ],
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify(
+              makeStatsGraphQLResponse({
+                publicCommits: 88,
+                restrictedCommits: null,
+              }),
+            ),
+            { status: 200 },
+          );
+        },
+      },
+    );
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(callNum, 2);
+    assert.ok(seenQueries[0].includes("restrictedContributionsCount"));
+    assert.ok(!seenQueries[1].includes("restrictedContributionsCount"));
+    const fallbackSvg = await fallbackRes.text();
+    assert.ok(fallbackSvg.includes(">88<"));
+    assert.ok(!fallbackSvg.includes("Private Contribs:"));
+    assert.ok(fallbackSvg.includes('height="195"'));
+  });
+
+  it("supports repository pagination and tolerates Cache API exceptions", async () => {
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+    };
+    const { ctx } = createCtx();
+    let pageCalls = 0;
+
+    const brokenCacheApi: CacheLike = {
+      async match() {
+        throw new Error("Cache API read failure");
+      },
+      async put() {
+        throw new Error("Cache API write failure");
+      },
+    };
+
+    const fetchFn: typeof fetch = async (_input, init) => {
+      pageCalls++;
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        variables?: { after?: string | null };
+      };
+      if (!body.variables?.after) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              user: {
+                ...makeStatsGraphQLResponse({ stars: [10, 5] }).data.user,
+                repositories: {
+                  nodes: [
+                    { stargazers: { totalCount: 10 } },
+                    { stargazers: { totalCount: 5 } },
+                  ],
+                  pageInfo: { hasNextPage: true, endCursor: "cursor_2" },
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          data: {
+            user: {
+              ...makeStatsGraphQLResponse({ stars: [3] }).data.user,
+              repositories: {
+                nodes: [{ stargazers: { totalCount: 3 } }],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const res = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      { fetchFn, cacheApi: brokenCacheApi },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(pageCalls, 2);
+    const svg = await res.text();
+    assert.ok(svg.includes(">18<")); // 10 + 5 + 3
+  });
+
+  it("truncates long language names and long display names to prevent SVG overlap/clipping", async () => {
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+    };
+    const { ctx } = createCtx();
+
+    const langsRes = await handleRequest(
+      new Request("https://example.com/api/top-langs"),
+      env,
+      ctx,
+      {
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify(
+              makeTopLangsGraphQLResponse([
+                [
+                  {
+                    name: "Common Workflow Language",
+                    size: 500,
+                    color: "#b5314c",
+                  },
+                  {
+                    name: "GCC Machine Description",
+                    size: 500,
+                    color: "#858585",
+                  },
+                ],
+              ]),
+            ),
+            { status: 200 },
+          ),
+      },
+    );
+    assert.equal(langsRes.status, 200);
+    const langsSvg = await langsRes.text();
+    assertBasicValidSvg(langsSvg);
+    assert.ok(langsSvg.includes("… 50.00%"));
+    assert.ok(langsSvg.includes('clipPath id="lang-col-clip"'));
+    assert.ok(!langsSvg.includes("Common Workflow Language 50.00%"));
+    assert.ok(!langsSvg.includes("GCC Machine Description 50.00%"));
+
+    clearMemoryCache();
+    const statsRes = await handleRequest(
+      new Request("https://example.com/api"),
+      env,
+      ctx,
+      {
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify(
+              makeStatsGraphQLResponse({
+                name: "VeryLongDisplayNameThatWouldOverflowTheCardWidth",
+              }),
+            ),
+            { status: 200 },
+          ),
+      },
+    );
+    assert.equal(statsRes.status, 200);
+    const statsSvg = await statsRes.text();
+    assertBasicValidSvg(statsSvg);
+    assert.ok(statsSvg.includes('clipPath id="stats-title-clip"'));
+    assert.ok(statsSvg.includes("…'s GitHub Stats"));
   });
 });

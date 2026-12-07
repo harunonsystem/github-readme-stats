@@ -31,6 +31,7 @@ export interface StatsData {
   displayName: string;
   totalStars: number;
   totalCommits: number;
+  privateContribs: number | null;
   totalPRs: number;
   totalIssues: number;
   contributedTo: number;
@@ -51,5 +52,6 @@ export interface TopLangsData {
 export interface CachedSvgRecord {
   svg: string;
   storedAt: number;
+  cachedAt?: number;
   expiresAt: number;
 }

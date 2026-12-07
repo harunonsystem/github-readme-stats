@@ -7,11 +7,30 @@ import type {
   TopLangsLayout,
 } from "./types.ts";
 
-export const CACHE_TTL_SECONDS = 14400;
-export const STALE_TTL_SECONDS = 86400;
+export const FRESH_TTL_SEC = 14400;
+export const STALE_TTL_SEC = 86400;
+export const MAX_CACHE_AGE_SEC = 100800;
 export const FRESH_CACHE_CONTROL =
   "public, max-age=14400, s-maxage=14400, stale-while-revalidate=86400";
+export const CACHE_API_CONTROL = "public, max-age=100800";
 export const STALE_CACHE_CONTROL = "public, max-age=300";
+
+function classifyCacheAge(
+  cachedAtMs: number,
+  nowMs: number,
+): "fresh" | "stale" | "expired" {
+  if (!Number.isFinite(cachedAtMs) || cachedAtMs <= 0) {
+    return "expired";
+  }
+  const ageMs = nowMs - cachedAtMs;
+  if (ageMs <= FRESH_TTL_SEC * 1000) {
+    return "fresh";
+  }
+  if (ageMs <= MAX_CACHE_AGE_SEC * 1000) {
+    return "stale";
+  }
+  return "expired";
+}
 
 const memoryCache = new Map<string, CachedSvgRecord>();
 
@@ -68,10 +87,16 @@ export async function readFromCache(
   // 1. Isolate memory cache
   const mem = memoryCache.get(cacheKey);
   if (mem) {
-    if (mem.expiresAt > nowMs) {
+    const cachedAt = mem.cachedAt ?? mem.storedAt;
+    const status = classifyCacheAge(cachedAt, nowMs);
+    if (status === "fresh") {
       return { svg: mem.svg, fresh: true };
     }
-    staleCandidate = mem.svg;
+    if (status === "stale") {
+      staleCandidate = mem.svg;
+    } else {
+      memoryCache.delete(cacheKey);
+    }
   }
 
   // 2. Cloudflare Cache API (caches.default)
@@ -83,19 +108,17 @@ export async function readFromCache(
       if (hit) {
         const svg = await hit.text();
         const storedAtHeader = Number(hit.headers.get("X-Cached-At") ?? "0");
-        const isFresh =
-          Number.isFinite(storedAtHeader) &&
-          storedAtHeader > 0 &&
-          nowMs - storedAtHeader < CACHE_TTL_SECONDS * 1000;
-        if (isFresh) {
+        const status = classifyCacheAge(storedAtHeader, nowMs);
+        if (status === "fresh") {
           memoryCache.set(cacheKey, {
             svg,
             storedAt: storedAtHeader,
-            expiresAt: storedAtHeader + CACHE_TTL_SECONDS * 1000,
+            cachedAt: storedAtHeader,
+            expiresAt: storedAtHeader + FRESH_TTL_SEC * 1000,
           });
           return { svg, fresh: true };
         }
-        if (!staleCandidate) {
+        if (status === "stale" && !staleCandidate) {
           staleCandidate = svg;
         }
       }
@@ -111,17 +134,23 @@ export async function readFromCache(
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<CachedSvgRecord>;
         if (typeof parsed.svg === "string" && parsed.svg.length > 0) {
-          const isFresh =
-            typeof parsed.expiresAt === "number" && parsed.expiresAt > nowMs;
-          if (isFresh) {
+          const cachedAt =
+            typeof parsed.cachedAt === "number"
+              ? parsed.cachedAt
+              : typeof parsed.storedAt === "number"
+                ? parsed.storedAt
+                : 0;
+          const status = classifyCacheAge(cachedAt, nowMs);
+          if (status === "fresh") {
             memoryCache.set(cacheKey, {
               svg: parsed.svg,
-              storedAt: parsed.storedAt ?? nowMs,
-              expiresAt: parsed.expiresAt ?? nowMs + CACHE_TTL_SECONDS * 1000,
+              storedAt: cachedAt,
+              cachedAt,
+              expiresAt: cachedAt + FRESH_TTL_SEC * 1000,
             });
             return { svg: parsed.svg, fresh: true };
           }
-          if (!staleCandidate) {
+          if (status === "stale" && !staleCandidate) {
             staleCandidate = parsed.svg;
           }
         }
@@ -149,7 +178,8 @@ export function writeToCache(
   const record: CachedSvgRecord = {
     svg,
     storedAt: nowMs,
-    expiresAt: nowMs + CACHE_TTL_SECONDS * 1000,
+    cachedAt: nowMs,
+    expiresAt: nowMs + FRESH_TTL_SEC * 1000,
   };
 
   memoryCache.set(cacheKey, record);
@@ -159,7 +189,7 @@ export function writeToCache(
       status: 200,
       headers: {
         "Content-Type": "image/svg+xml; charset=utf-8",
-        "Cache-Control": FRESH_CACHE_CONTROL,
+        "Cache-Control": CACHE_API_CONTROL,
         "X-Cached-At": String(nowMs),
       },
     });
@@ -173,7 +203,7 @@ export function writeToCache(
   if (env.STATS_CACHE) {
     ctx.waitUntil(
       env.STATS_CACHE.put(cacheKey, JSON.stringify(record), {
-        expirationTtl: CACHE_TTL_SECONDS + STALE_TTL_SECONDS,
+        expirationTtl: MAX_CACHE_AGE_SEC,
       }).catch(() => {}),
     );
   }

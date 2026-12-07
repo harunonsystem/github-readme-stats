@@ -41,6 +41,16 @@ export interface HandlerDeps {
   cacheApi?: CacheLike;
 }
 
+type RefreshResult =
+  | { ok: true; svg: string; cachedAt: number }
+  | { ok: false; retryAfter: number };
+
+const inFlight = new Map<string, Promise<RefreshResult>>();
+
+export function clearInFlight(): void {
+  inFlight.clear();
+}
+
 function svgHeaders(extra?: Record<string, string>): Headers {
   const headers = new Headers({
     "Content-Type": "image/svg+xml; charset=utf-8",
@@ -246,43 +256,60 @@ async function routeRequest(
     });
   }
 
-  try {
-    const svg = await renderFreshSvg();
-    writeToCache(cacheKey, svg, env, ctx, deps.cacheApi);
-    return new Response(svg, {
+  let refreshPromise = inFlight.get(cacheKey);
+  if (!refreshPromise) {
+    refreshPromise = (async (): Promise<RefreshResult> => {
+      try {
+        const svg = await renderFreshSvg();
+        const cachedAt = Date.now();
+        writeToCache(cacheKey, svg, env, ctx, deps.cacheApi, cachedAt);
+        return { ok: true, svg, cachedAt };
+      } catch (err) {
+        const retryAfter =
+          err instanceof GitHubRateLimitError
+            ? err.retryAfterSeconds
+            : getRateLimitRemainingSeconds();
+        return { ok: false, retryAfter: retryAfter > 0 ? retryAfter : 60 };
+      } finally {
+        if (inFlight.get(cacheKey) === refreshPromise) {
+          inFlight.delete(cacheKey);
+        }
+      }
+    })();
+    inFlight.set(cacheKey, refreshPromise);
+    ctx.waitUntil(refreshPromise);
+  }
+
+  const result = await refreshPromise;
+  if (result.ok) {
+    return new Response(result.svg, {
       status: 200,
       headers: svgHeaders({
         "Cache-Control": FRESH_CACHE_CONTROL,
         "X-Cache": "MISS",
       }),
     });
-  } catch (err) {
-    if (cached) {
-      return new Response(cached.svg, {
-        status: 200,
-        headers: svgHeaders({
-          "Cache-Control": STALE_CACHE_CONTROL,
-          "X-Cache": "STALE",
-        }),
-      });
-    }
-
-    const retryAfter =
-      err instanceof GitHubRateLimitError
-        ? err.retryAfterSeconds
-        : getRateLimitRemainingSeconds();
-    const extra: Record<string, string> = { "X-Cache": "MISS" };
-    if (retryAfter > 0) {
-      extra["Retry-After"] = String(retryAfter);
-    }
-
-    return svgErrorResponse(
-      503,
-      "Service Temporarily Unavailable",
-      "GitHub stats are temporarily unavailable. Please try again later.",
-      extra,
-    );
   }
+
+  if (cached) {
+    return new Response(cached.svg, {
+      status: 200,
+      headers: svgHeaders({
+        "Cache-Control": STALE_CACHE_CONTROL,
+        "X-Cache": "STALE",
+      }),
+    });
+  }
+
+  return svgErrorResponse(
+    503,
+    "Service Temporarily Unavailable",
+    "GitHub stats are temporarily unavailable. Please try again later.",
+    {
+      "X-Cache": "MISS",
+      "Retry-After": String(result.retryAfter),
+    },
+  );
 }
 
 export async function handleRequest(

@@ -50,6 +50,36 @@ export function formatNumber(n: number): string {
   return String(Math.round(n));
 }
 
+function charUnits(ch: string): number {
+  const code = ch.codePointAt(0) ?? 0;
+  if (code > 0x2e7f) return 1.7;
+  if ("ilI1!.,:;|'` ".includes(ch)) return 0.55;
+  if ("mwMWQGOCDU".includes(ch)) return 1.25;
+  if (ch >= "A" && ch <= "Z") return 1.1;
+  return 0.95;
+}
+
+export function truncateText(text: string, maxUnits: number): string {
+  let used = 0;
+  let out = "";
+  const chars = Array.from(text);
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const w = charUnits(ch);
+    if (used + w > maxUnits) {
+      while (out.length > 0 && used + 1.0 > maxUnits) {
+        const removed = out.slice(-1);
+        out = out.slice(0, -1);
+        used -= charUnits(removed);
+      }
+      return `${out}…`;
+    }
+    out += ch;
+    used += w;
+  }
+  return text;
+}
+
 interface StatRow {
   label: string;
   value: string;
@@ -66,6 +96,7 @@ const STAT_ICONS = {
     "M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z",
   contributed:
     "M2 2.5A2.5 2.5 0 0 1 4.5 0h8.75a.75.75 0 0 1 .75.75v12.5a.75.75 0 0 1-.75.75h-2.5a.75.75 0 0 1 0-1.5h1.75v-2h-8a1 1 0 0 0-.714 1.7.75.75 0 1 1-1.072 1.05A2.495 2.495 0 0 1 2 11.5Zm10.5-1h-8a1 1 0 0 0-1 1v6.708A2.486 2.486 0 0 1 4.5 9h8Z",
+  lock: "M4 4a4 4 0 0 1 8 0v2h.25c.966 0 1.75.784 1.75 1.75v5.5A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25v-5.5C2 6.784 2.784 6 3.75 6H4Zm8.25 3.5h-8.5a.25.25 0 0 0-.25.25v5.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25v-5.5a.25.25 0 0 0-.25-.25ZM10.5 6V4a2.5 2.5 0 1 0-5 0v2Z",
 };
 
 export function renderStatsCard(
@@ -74,8 +105,9 @@ export function renderStatsCard(
 ): string {
   const palette = THEMES[options.theme];
   const width = 450;
-  const height = 195;
-  const titleText = `${escapeXml(data.displayName || data.username)}'s GitHub Stats`;
+  const rawDisplayName = data.displayName || data.username;
+  const fullTitleText = `${escapeXml(rawDisplayName)}'s GitHub Stats`;
+  const clippedTitleText = `${escapeXml(truncateText(rawDisplayName, 22))}'s GitHub Stats`;
 
   const rows: StatRow[] = [
     {
@@ -88,6 +120,17 @@ export function renderStatsCard(
       value: formatNumber(data.totalCommits),
       iconPath: STAT_ICONS.commits,
     },
+  ];
+
+  if (typeof data.privateContribs === "number") {
+    rows.push({
+      label: "Private Contribs:",
+      value: formatNumber(data.privateContribs),
+      iconPath: STAT_ICONS.lock,
+    });
+  }
+
+  rows.push(
     {
       label: "Total PRs:",
       value: formatNumber(data.totalPRs),
@@ -103,8 +146,9 @@ export function renderStatsCard(
       value: formatNumber(data.contributedTo),
       iconPath: STAT_ICONS.contributed,
     },
-  ];
+  );
 
+  const height = 70 + rows.length * 25;
   const labelX = options.showIcons ? 25 : 0;
   const valueX = 240;
 
@@ -120,14 +164,15 @@ export function renderStatsCard(
 
   return [
     `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="card-title">`,
-    `<title id="card-title">${titleText}</title>`,
+    `<title id="card-title">${fullTitleText}</title>`,
     `<style>`,
     `.header { font: 600 18px 'Segoe UI', Ubuntu, Sans-Serif; fill: ${palette.title}; }`,
     `.stat { font: 600 14px 'Segoe UI', Ubuntu, 'Helvetica Neue', Sans-Serif; fill: ${palette.text}; }`,
     `.bold { font-weight: 700; }`,
     `</style>`,
+    `<defs><clipPath id="stats-title-clip"><rect x="0" y="-20" width="400" height="28"/></clipPath></defs>`,
     `<rect x="0.5" y="0.5" rx="4.5" height="${height - 1}" width="${width - 1}" fill="${palette.bg}" stroke="${palette.border}" stroke-opacity="1"/>`,
-    `<g transform="translate(25, 35)"><text x="0" y="0" class="header">${titleText}</text></g>`,
+    `<g transform="translate(25, 35)" clip-path="url(#stats-title-clip)"><text x="0" y="0" class="header">${clippedTitleText}</text></g>`,
     `<g transform="translate(25, 60)">${rowsSvg}</g>`,
     `</svg>`,
   ].join("");
@@ -138,11 +183,13 @@ export function renderTopLangsCard(
   options: { layout: TopLangsLayout; theme: ThemeName },
 ): string {
   const palette = THEMES[options.theme];
-  const width = 300;
+  const width = 350;
   const languages = data.languages;
   const rowsCount = Math.max(1, Math.ceil(languages.length / 2));
   const height = languages.length === 0 ? 120 : 105 + rowsCount * 24;
-  const barWidth = 250;
+  const barWidth = 300;
+  const colStep = 155;
+  const colTextWidth = 130;
 
   if (languages.length === 0) {
     return [
@@ -177,11 +224,12 @@ export function renderTopLangsCard(
     .map((lang, idx) => {
       const col = idx % 2;
       const row = Math.floor(idx / 2);
-      const x = col * 130;
+      const x = col * colStep;
       const y = row * 24;
       const color = sanitizeHexColor(lang.color);
-      const label = `${escapeXml(lang.name)} ${lang.percentage.toFixed(2)}%`;
-      return `<g transform="translate(${x}, ${y})"><circle cx="5" cy="6" r="5" fill="${color}"/><text x="15" y="10" class="lang-name">${label}</text></g>`;
+      const displayLang = truncateText(lang.name, 13);
+      const label = `${escapeXml(displayLang)} ${lang.percentage.toFixed(2)}%`;
+      return `<g transform="translate(${x}, ${y})"><circle cx="5" cy="6" r="5" fill="${color}"/><text x="15" y="10" class="lang-name" clip-path="url(#lang-col-clip)">${label}</text></g>`;
     })
     .join("");
 
@@ -192,10 +240,13 @@ export function renderTopLangsCard(
     `.header { font: 600 18px 'Segoe UI', Ubuntu, Sans-Serif; fill: ${palette.title}; }`,
     `.lang-name { font: 400 11px 'Segoe UI', Ubuntu, Sans-Serif; fill: ${palette.text}; }`,
     `</style>`,
+    `<defs>`,
+    `<clipPath id="progress-clip"><rect x="0" y="0" width="${barWidth}" height="8" rx="4"/></clipPath>`,
+    `<clipPath id="lang-col-clip"><rect x="15" y="-4" width="${colTextWidth}" height="20"/></clipPath>`,
+    `</defs>`,
     `<rect x="0.5" y="0.5" rx="4.5" height="${height - 1}" width="${width - 1}" fill="${palette.bg}" stroke="${palette.border}"/>`,
     `<g transform="translate(25, 35)"><text x="0" y="0" class="header">Most Used Languages</text></g>`,
     `<g transform="translate(25, 55)">`,
-    `<defs><clipPath id="progress-clip"><rect x="0" y="0" width="${barWidth}" height="8" rx="4"/></clipPath></defs>`,
     `<g clip-path="url(#progress-clip)">${barSegments}</g>`,
     `</g>`,
     `<g transform="translate(25, 80)">${legendItems}</g>`,

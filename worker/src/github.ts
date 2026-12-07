@@ -56,23 +56,48 @@ function clampCooldownSeconds(seconds: number): number {
   );
 }
 
+function parseRetryAfterSeconds(
+  retryAfterHeader: string | null,
+  nowMs: number,
+): number | null {
+  if (!retryAfterHeader) return null;
+  const trimmed = retryAfterHeader.trim();
+  if (!trimmed) return null;
+
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return numeric;
+  }
+
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    const diffSec = Math.ceil((parsedDateMs - nowMs) / 1000);
+    return diffSec > 0 ? diffSec : MIN_COOLDOWN_SEC;
+  }
+
+  return null;
+}
+
 function activateRateLimitCooldown(
+  remainingHeader: string | null,
   resetHeader: string | null,
   retryAfterHeader: string | null,
   nowMs = Date.now(),
 ): number {
   let waitSeconds = MIN_COOLDOWN_SEC;
 
-  if (resetHeader) {
-    const resetEpoch = Number(resetHeader);
-    if (Number.isFinite(resetEpoch) && resetEpoch > 0) {
-      waitSeconds = resetEpoch - Math.floor(nowMs / 1000);
-    }
-  } else if (retryAfterHeader) {
-    const retryAfter = Number(retryAfterHeader);
-    if (Number.isFinite(retryAfter) && retryAfter > 0) {
-      waitSeconds = retryAfter;
-    }
+  const resetEpoch = resetHeader ? Number(resetHeader) : NaN;
+  const hasValidReset = Number.isFinite(resetEpoch) && resetEpoch > 0;
+  const retryAfterSec = parseRetryAfterSeconds(retryAfterHeader, nowMs);
+
+  // Only prioritize x-ratelimit-reset on primary quota exhaustion (remaining === "0").
+  // For secondary rate limits / 429 with Retry-After, prefer Retry-After.
+  if (remainingHeader === "0" && hasValidReset) {
+    waitSeconds = resetEpoch - Math.floor(nowMs / 1000);
+  } else if (retryAfterSec !== null) {
+    waitSeconds = retryAfterSec;
+  } else if (hasValidReset) {
+    waitSeconds = resetEpoch - Math.floor(nowMs / 1000);
   }
 
   const clamped = clampCooldownSeconds(waitSeconds);
@@ -80,16 +105,52 @@ function activateRateLimitCooldown(
   return getRateLimitRemainingSeconds(nowMs);
 }
 
-interface GraphQLResponse<T> {
-  data?: T;
-  errors?: Array<{ type?: string; message?: string }>;
+interface GraphQLErrorItem {
+  type?: string;
+  message?: string;
+  path?: Array<string | number>;
 }
 
-async function callGitHubGraphQL<T>(
+interface GraphQLResponse<T> {
+  data?: T;
+  errors?: GraphQLErrorItem[];
+}
+
+class GitHubRestrictedFallbackError extends Error {
+  constructor(message = "Restricted contributions permission denied") {
+    super(message);
+    this.name = "GitHubRestrictedFallbackError";
+  }
+}
+
+function isRestrictedContribsError(err: GraphQLErrorItem): boolean {
+  return (
+    Array.isArray(err.path) &&
+    err.path.length === 3 &&
+    err.path[0] === "user" &&
+    err.path[1] === "contributionsCollection" &&
+    err.path[2] === "restrictedContributionsCount"
+  );
+}
+
+function isPermissionError(err: GraphQLErrorItem): boolean {
+  if (err.type === "FORBIDDEN" || err.type === "INSUFFICIENT_SCOPES") {
+    return true;
+  }
+  const msg = typeof err.message === "string" ? err.message.toLowerCase() : "";
+  return (
+    msg.includes("resource not accessible by personal access token") ||
+    msg.includes("forbidden") ||
+    msg.includes("insufficient")
+  );
+}
+
+async function callGitHubGraphQL<T extends { user?: unknown }>(
   query: string,
   variables: Record<string, unknown>,
   token: string,
   fetchFn: typeof fetch = fetch,
+  options: { allowRestrictedContribsPartialError?: boolean } = {},
 ): Promise<T> {
   const remainingCooldown = getRateLimitRemainingSeconds();
   if (remainingCooldown > 0) {
@@ -120,10 +181,31 @@ async function callGitHubGraphQL<T>(
 
   if (
     response.status === 429 ||
-    (response.status === 403 && remainingHeader === "0")
+    (response.status === 403 &&
+      (remainingHeader === "0" || Boolean(retryAfterHeader?.trim())))
   ) {
-    const wait = activateRateLimitCooldown(resetHeader, retryAfterHeader);
+    const wait = activateRateLimitCooldown(
+      remainingHeader,
+      resetHeader,
+      retryAfterHeader,
+    );
     throw new GitHubRateLimitError(wait);
+  }
+
+  if (response.status === 403) {
+    const bodyText = await response.text().catch(() => "");
+    if (
+      bodyText.includes("RATE_LIMITED") ||
+      bodyText.toLowerCase().includes("secondary rate limit")
+    ) {
+      const wait = activateRateLimitCooldown(
+        remainingHeader,
+        resetHeader,
+        retryAfterHeader,
+      );
+      throw new GitHubRateLimitError(wait);
+    }
+    throw new GitHubUpstreamError(403, "GitHub API returned HTTP 403");
   }
 
   if (!response.ok) {
@@ -148,15 +230,30 @@ async function callGitHubGraphQL<T>(
           e.message.toLowerCase().includes("rate limit")),
     );
     if (isRateLimited) {
-      const wait = activateRateLimitCooldown(resetHeader, retryAfterHeader);
+      const wait = activateRateLimitCooldown(
+        remainingHeader,
+        resetHeader,
+        retryAfterHeader,
+      );
       throw new GitHubRateLimitError(wait);
     }
 
-    // If data is completely missing, fail as upstream error; otherwise allow
-    // partial data (e.g. restrictedContributionsCount denied by fine-grained PAT).
-    if (!payload.data) {
-      throw new GitHubUpstreamError(502, "GitHub GraphQL query failed");
+    if (options.allowRestrictedContribsPartialError) {
+      const hasUser = payload.data?.user != null;
+      const allRestrictedOnly = payload.errors.every(isRestrictedContribsError);
+      if (hasUser && allRestrictedOnly) {
+        return payload.data as T;
+      }
+
+      const hasPermissionOrRestrictedErr = payload.errors.some(
+        (e) => isRestrictedContribsError(e) || isPermissionError(e),
+      );
+      if (!hasUser && hasPermissionOrRestrictedErr) {
+        throw new GitHubRestrictedFallbackError();
+      }
     }
+
+    throw new GitHubUpstreamError(502, "GitHub GraphQL query failed");
   }
 
   if (!payload.data) {
@@ -166,14 +263,17 @@ async function callGitHubGraphQL<T>(
   return payload.data;
 }
 
-const STATS_QUERY = `
+function buildStatsQuery(includeRestricted: boolean): string {
+  const restrictedField = includeRestricted
+    ? "\n      restrictedContributionsCount"
+    : "";
+  return `
 query userStats($login: String!, $after: String) {
   user(login: $login) {
     name
     login
     contributionsCollection {
-      totalCommitContributions
-      restrictedContributionsCount
+      totalCommitContributions${restrictedField}
     }
     repositoriesContributedTo(
       first: 1
@@ -193,6 +293,7 @@ query userStats($login: String!, $after: String) {
     repositories(
       first: 100
       ownerAffiliations: OWNER
+      privacy: PUBLIC
       orderBy: { direction: DESC, field: STARGAZERS }
       after: $after
     ) {
@@ -209,6 +310,10 @@ query userStats($login: String!, $after: String) {
   }
 }
 `;
+}
+
+const STATS_QUERY = buildStatsQuery(true);
+const STATS_PUBLIC_QUERY = buildStatsQuery(false);
 
 interface StatsQueryResult {
   user: {
@@ -231,22 +336,27 @@ interface StatsQueryResult {
   } | null;
 }
 
-export async function fetchGitHubStats(
+async function runStatsPagination(
   username: string,
-  countPrivate: boolean,
+  includeRestricted: boolean,
   token: string,
-  fetchFn: typeof fetch = fetch,
-): Promise<StatsData> {
+  fetchFn: typeof fetch,
+): Promise<{
+  baseUser: NonNullable<StatsQueryResult["user"]>;
+  totalStars: number;
+}> {
+  const query = includeRestricted ? STATS_QUERY : STATS_PUBLIC_QUERY;
   let after: string | null = null;
   let totalStars = 0;
   let baseUser: StatsQueryResult["user"] = null;
 
   for (let page = 0; page < MAX_PAGES; page++) {
     const data = await callGitHubGraphQL<StatsQueryResult>(
-      STATS_QUERY,
+      query,
       { login: username, after },
       token,
       fetchFn,
+      { allowRestrictedContribsPartialError: includeRestricted },
     );
 
     if (!data.user) {
@@ -278,17 +388,52 @@ export async function fetchGitHubStats(
     throw new GitHubUpstreamError(502, "Missing user data");
   }
 
+  return { baseUser, totalStars };
+}
+
+export async function fetchGitHubStats(
+  username: string,
+  countPrivate: boolean,
+  token: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<StatsData> {
+  let result: {
+    baseUser: NonNullable<StatsQueryResult["user"]>;
+    totalStars: number;
+  };
+  let usedFallback = false;
+
+  if (countPrivate) {
+    try {
+      result = await runStatsPagination(username, true, token, fetchFn);
+    } catch (err) {
+      if (err instanceof GitHubRestrictedFallbackError) {
+        usedFallback = true;
+        result = await runStatsPagination(username, false, token, fetchFn);
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    result = await runStatsPagination(username, false, token, fetchFn);
+  }
+
+  const { baseUser, totalStars } = result;
   const publicCommits =
     baseUser.contributionsCollection?.totalCommitContributions ?? 0;
-  const restrictedCommits = countPrivate
-    ? (baseUser.contributionsCollection?.restrictedContributionsCount ?? 0)
-    : 0;
+  const rawRestricted =
+    baseUser.contributionsCollection?.restrictedContributionsCount;
+  const privateContribs =
+    countPrivate && !usedFallback && typeof rawRestricted === "number"
+      ? rawRestricted
+      : null;
 
   return {
     username: baseUser.login || username,
     displayName: baseUser.name || baseUser.login || username,
     totalStars,
-    totalCommits: publicCommits + restrictedCommits,
+    totalCommits: publicCommits,
+    privateContribs,
     totalPRs: baseUser.pullRequests?.totalCount ?? 0,
     totalIssues:
       (baseUser.openIssues?.totalCount ?? 0) +
@@ -304,6 +449,7 @@ query topLangs($login: String!, $after: String) {
       first: 100
       ownerAffiliations: OWNER
       isFork: false
+      privacy: PUBLIC
       orderBy: { direction: DESC, field: UPDATED_AT }
       after: $after
     ) {
