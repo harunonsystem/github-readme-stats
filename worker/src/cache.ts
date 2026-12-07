@@ -74,6 +74,26 @@ function getDefaultCache(): CacheLike | undefined {
 export interface CacheLookupResult {
   svg: string;
   fresh: boolean;
+  cachedAt: number;
+}
+
+export function readMemoryCache(
+  cacheKey: string,
+  nowMs = Date.now(),
+): CacheLookupResult | null {
+  const mem = memoryCache.get(cacheKey);
+  if (!mem) return null;
+  const cachedAt = mem.cachedAt ?? mem.storedAt;
+  const status = classifyCacheAge(cachedAt, nowMs);
+  if (status === "expired") {
+    memoryCache.delete(cacheKey);
+    return null;
+  }
+  return {
+    svg: mem.svg,
+    fresh: status === "fresh",
+    cachedAt,
+  };
 }
 
 export async function readFromCache(
@@ -82,7 +102,7 @@ export async function readFromCache(
   cacheApi: CacheLike | undefined = getDefaultCache(),
   nowMs = Date.now(),
 ): Promise<CacheLookupResult | null> {
-  let staleCandidate: string | null = null;
+  let staleCandidate: { svg: string; cachedAt: number } | null = null;
 
   // 1. Isolate memory cache
   const mem = memoryCache.get(cacheKey);
@@ -90,10 +110,10 @@ export async function readFromCache(
     const cachedAt = mem.cachedAt ?? mem.storedAt;
     const status = classifyCacheAge(cachedAt, nowMs);
     if (status === "fresh") {
-      return { svg: mem.svg, fresh: true };
+      return { svg: mem.svg, fresh: true, cachedAt };
     }
     if (status === "stale") {
-      staleCandidate = mem.svg;
+      staleCandidate = { svg: mem.svg, cachedAt };
     } else {
       memoryCache.delete(cacheKey);
     }
@@ -116,10 +136,10 @@ export async function readFromCache(
             cachedAt: storedAtHeader,
             expiresAt: storedAtHeader + FRESH_TTL_SEC * 1000,
           });
-          return { svg, fresh: true };
+          return { svg, fresh: true, cachedAt: storedAtHeader };
         }
         if (status === "stale" && !staleCandidate) {
-          staleCandidate = svg;
+          staleCandidate = { svg, cachedAt: storedAtHeader };
         }
       }
     } catch {
@@ -148,10 +168,10 @@ export async function readFromCache(
               cachedAt,
               expiresAt: cachedAt + FRESH_TTL_SEC * 1000,
             });
-            return { svg: parsed.svg, fresh: true };
+            return { svg: parsed.svg, fresh: true, cachedAt };
           }
           if (status === "stale" && !staleCandidate) {
-            staleCandidate = parsed.svg;
+            staleCandidate = { svg: parsed.svg, cachedAt };
           }
         }
       }
@@ -161,7 +181,11 @@ export async function readFromCache(
   }
 
   if (staleCandidate) {
-    return { svg: staleCandidate, fresh: false };
+    return {
+      svg: staleCandidate.svg,
+      fresh: false,
+      cachedAt: staleCandidate.cachedAt,
+    };
   }
 
   return null;

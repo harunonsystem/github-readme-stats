@@ -27,13 +27,13 @@
 
 Worker は `GITHUB_TOKEN` を第一優先、`PAT_1` を互換フォールバックとして参照します。
 
-### 公開範囲と最小権限 PAT 方針
+### 公開範囲と公開データ専用 PAT の必須運用境界
 
-- **リポジトリデータの公開範囲**: Stats のスター数集計および Top Languages の言語構成集計は、GraphQL クエリで `privacy: PUBLIC` を明示指定しており、**公開リポジトリのみ**を対象とします。仮に private repo を読める PAT を設定しても、非公開リポジトリの言語構成やスター数は公開 SVG に集計・露出されません。
-- **`Total Commits` と `Private Contribs` の分離**:
-  - `Total Commits`: 公開コミット数（`totalCommitContributions`）のみを集計・表示します。
-  - `Private Contribs`: `count_private=true` かつ GraphQL で `restrictedContributionsCount` を取得できた場合のみ、別行 `Private Contribs` として表示します（PAT に権限がない場合は自動で公開クエリへフォールバックし、この行を省略します）。
-- **最小権限 PAT の推奨**: 公開プロフィール用途のみであれば、Fine-grained PAT は公開情報のみの最小権限（または Classic PAT の `public_repo` のみ、もしくは `read:user` なし）で運用できます。`count_private=true` で非公開コントリビューション件数も表示したい場合のみ、`read:user` 等の最小権限を付与してください。
+- **公開データ専用 PAT を必須運用境界とする理由**: GitHub GraphQL API の仕様上、トークンに `read:user` と非公開リポジトリ閲覧権限が付与されていると、`contributionsCollection.totalCommitContributions`、`pullRequests`、`issues`、`repositoriesContributedTo` にトークンから可視な private / internal リポジトリの件数が含まれ得ます（`totalCommitContributions` は常に公開限定ではありません）。そのため、本番・開発ともに **公開データ専用 PAT（Fine-grained PAT で Public Repositories の read-only のみ、または Classic PAT で `read:user` のみ。`repo` や非公開リポジトリ権限は一切付与しない）** の使用を必須とします。
+- **コード側の多層防御**:
+  - `repositories(..., privacy: PUBLIC)` を Stats のスター数集計および Top Languages の言語構成集計で明示指定し、非公開リポジトリの言語構成・スター数を除外しています。
+  - `count_private=false` の場合は `restrictedContributionsCount` を要求せず、`commitContributionsByRepository(maxRepositories: 100)` から `repository.isPrivate === false` のリポジトリのみを合計して `Total Commits` に使用します（万一非公開リポ権限を持つトークンが誤設定されても、`count_private=false` で非公開コミットが混入しません）。
+  - `count_private=true` の場合は `totalCommitContributions`（トークンから可視なコミット）と `restrictedContributionsCount`（別行 `Private Contribs`）を使用します（PAT に権限がない場合は自動で公開クエリへフォールバックし、`Private Contribs` 行を省略します）。
 
 ```sh
 npx wrangler secret put GITHUB_TOKEN
