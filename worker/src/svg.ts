@@ -50,6 +50,15 @@ export function formatNumber(n: number): string {
   return String(Math.round(n));
 }
 
+export function formatLowerBoundNumber(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return "0+";
+  if (n >= 1000) {
+    const flooredTenths = Math.floor(n / 100) / 10;
+    return `${flooredTenths.toFixed(1).replace(/\.0$/, "")}k+`;
+  }
+  return `${Math.floor(n)}+`;
+}
+
 function charUnits(ch: string): number {
   const code = ch.codePointAt(0) ?? 0;
   if (code > 0x2e7f) return 1.25;
@@ -133,7 +142,9 @@ export function renderStatsCard(
     },
     {
       label: "Total Commits:",
-      value: `${formatNumber(data.totalCommits)}${data.commitsTruncated ? "+" : ""}`,
+      value: data.commitsTruncated
+        ? formatLowerBoundNumber(data.totalCommits)
+        : formatNumber(data.totalCommits),
       iconPath: STAT_ICONS.commits,
     },
   ];

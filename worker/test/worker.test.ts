@@ -1967,4 +1967,42 @@ describe("github-readme-stats custom worker", () => {
     const svg = await res.text();
     assert.ok(svg.includes(">1.2k+<"));
   });
+
+  // Round 4 (RVW-10): Truncated lower-bound formatting floors instead of rounding up (1151 -> 1.1k+, never 1.2k+)
+  it("floors truncated Total Commits lower bound so displayed value never exceeds actual count (1151 -> 1.1k+)", async () => {
+    const env: Env = {
+      TARGET_USERNAME: "harunonsystem",
+      GITHUB_TOKEN: "ghp_test_token",
+    };
+    const { ctx } = createCtx();
+    // 99 repos * 11 commits + 1 repo * 62 commits = 1151 commits across 100 repos
+    const repos1151 = [
+      ...Array.from({ length: 99 }, () => ({
+        isPrivate: false,
+        totalCount: 11,
+      })),
+      { isPrivate: false, totalCount: 62 },
+    ];
+
+    const res = await handleRequest(
+      new Request("https://example.com/api?count_private=false"),
+      env,
+      ctx,
+      {
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify(
+              makeStatsGraphQLResponse({
+                commitRepos: repos1151,
+              }),
+            ),
+            { status: 200 },
+          ),
+      },
+    );
+    assert.equal(res.status, 200);
+    const svg = await res.text();
+    assert.ok(svg.includes(">1.1k+<"));
+    assert.ok(!svg.includes(">1.2k+<"));
+  });
 });

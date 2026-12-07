@@ -53,7 +53,7 @@ GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
 - **通常応答**: `Cache-Control: public, max-age=14400, s-maxage=14400, stale-while-revalidate=86400` で配信し、`ctx.waitUntil` により `caches.default` へ保存します。
 - **任意 KV (`STATS_CACHE`)**: `wrangler.jsonc` には必須バインドを入れていません。KV を併用したい場合は Cloudflare 側で KV Namespace を作成し、`wrangler.jsonc` へ `kv_namespaces`（binding: `STATS_CACHE`）を追加すると stale フォールバック先として自動利用されます。
 - **レート制限・上流障害耐性**:
-  - GitHub API から `429` / `403` / GraphQL `RATE_LIMITED` を検知すると isolate 内クールダウンを設定します。`x-ratelimit-reset` を参照するのは **primary 枯渇（`x-ratelimit-remaining: 0`）のときのみ** であり、secondary `403` や `x-ratelimit-remaining > 0` の `429` では `Retry-After` ヘッダ（`60s..3600s` クランプ）を優先し、`Retry-After` が無ければ既定の `60s` を使用します。
+  - GitHub API から `429`、GraphQL `RATE_LIMITED`、またはレート制限と判定された `403`（`x-ratelimit-remaining: 0`、`Retry-After` ヘッダ付与、またはボディに `RATE_LIMITED` / `secondary rate limit` を含む場合）を検知すると isolate 内クールダウンを設定します（権限不足など一般の `403` はクールダウン対象外です）。`x-ratelimit-reset` を参照するのは **primary 枯渇（`x-ratelimit-remaining: 0`）のときのみ** であり、secondary `403` や `x-ratelimit-remaining > 0` の `429` では `Retry-After` ヘッダ（`60s..3600s` クランプ）を優先し、`Retry-After` が無ければ既定の `60s` を使用します。
   - クールダウン中や上流 `5xx` / タイムアウト時は、stale キャッシュ（メモリ / Cache API / 任意 KV）があれば `200` + `X-Cache: STALE` + `Cache-Control: public, max-age=300` で配信し、README 表示を維持します。
   - stale キャッシュが存在しない場合のみ、`503 Service Unavailable`（`Cache-Control: no-store`、クールダウン中は `Retry-After` 付き）を返します。
 
