@@ -2,7 +2,9 @@ import {
   buildStatsCacheKey,
   buildTopLangsCacheKey,
   FRESH_CACHE_CONTROL,
+  MAX_CACHE_AGE_SEC,
   readFromCache,
+  readMemoryCache,
   STALE_CACHE_CONTROL,
   writeToCache,
 } from "./cache.ts";
@@ -256,6 +258,21 @@ async function routeRequest(
     });
   }
 
+  // Re-check synchronous isolate memory cache after async lookup in case a
+  // concurrent leader completed a refresh while we were awaiting Cache API / KV.
+  const memAfterAsync = readMemoryCache(cacheKey);
+  if (memAfterAsync?.fresh) {
+    return new Response(memAfterAsync.svg, {
+      status: 200,
+      headers: svgHeaders({
+        "Cache-Control": FRESH_CACHE_CONTROL,
+        "X-Cache": "HIT",
+      }),
+    });
+  }
+
+  const staleCandidate = cached ?? memAfterAsync;
+
   let refreshPromise = inFlight.get(cacheKey);
   if (!refreshPromise) {
     refreshPromise = (async (): Promise<RefreshResult> => {
@@ -291,8 +308,11 @@ async function routeRequest(
     });
   }
 
-  if (cached) {
-    return new Response(cached.svg, {
+  if (
+    staleCandidate &&
+    Date.now() - staleCandidate.cachedAt <= MAX_CACHE_AGE_SEC * 1000
+  ) {
+    return new Response(staleCandidate.svg, {
       status: 200,
       headers: svgHeaders({
         "Cache-Control": STALE_CACHE_CONTROL,

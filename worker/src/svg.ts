@@ -52,29 +52,40 @@ export function formatNumber(n: number): string {
 
 function charUnits(ch: string): number {
   const code = ch.codePointAt(0) ?? 0;
-  if (code > 0x2e7f) return 1.7;
-  if ("ilI1!.,:;|'` ".includes(ch)) return 0.55;
-  if ("mwMWQGOCDU".includes(ch)) return 1.25;
-  if (ch >= "A" && ch <= "Z") return 1.1;
-  return 0.95;
+  if (code > 0x2e7f) return 1.25;
+  if ("ilI1!.,:;|'` ".includes(ch)) return 0.45;
+  if ("WM".includes(ch)) return 1.05;
+  if ("mwQGOCDU@#%".includes(ch)) return 0.9;
+  if (ch >= "A" && ch <= "Z") return 0.8;
+  return 0.62;
+}
+
+function textUnits(text: string): number {
+  let total = 0;
+  for (const ch of Array.from(text)) {
+    total += charUnits(ch);
+  }
+  return total;
 }
 
 export function truncateText(text: string, maxUnits: number): string {
-  let used = 0;
-  let out = "";
   const chars = Array.from(text);
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i];
+  const outChars: string[] = [];
+  let used = 0;
+  const ellipsisUnits = 1.0;
+
+  for (const ch of chars) {
     const w = charUnits(ch);
     if (used + w > maxUnits) {
-      while (out.length > 0 && used + 1.0 > maxUnits) {
-        const removed = out.slice(-1);
-        out = out.slice(0, -1);
-        used -= charUnits(removed);
+      while (outChars.length > 0 && used + ellipsisUnits > maxUnits) {
+        const removed = outChars.pop();
+        if (removed !== undefined) {
+          used -= charUnits(removed);
+        }
       }
-      return `${out}…`;
+      return `${outChars.join("")}…`;
     }
-    out += ch;
+    outChars.push(ch);
     used += w;
   }
   return text;
@@ -105,9 +116,14 @@ export function renderStatsCard(
 ): string {
   const palette = THEMES[options.theme];
   const width = 450;
+  const innerWidth = width - 50;
+  const headerFontSize = 18;
+  const titleSuffix = "'s GitHub Stats";
   const rawDisplayName = data.displayName || data.username;
-  const fullTitleText = `${escapeXml(rawDisplayName)}'s GitHub Stats`;
-  const clippedTitleText = `${escapeXml(truncateText(rawDisplayName, 22))}'s GitHub Stats`;
+  const suffixUnits = textUnits(titleSuffix);
+  const maxNameUnits = Math.max(1, innerWidth / headerFontSize - suffixUnits);
+  const fullTitleText = `${escapeXml(rawDisplayName)}${titleSuffix}`;
+  const clippedTitleText = `${escapeXml(truncateText(rawDisplayName, maxNameUnits))}${titleSuffix}`;
 
   const rows: StatRow[] = [
     {
@@ -183,13 +199,18 @@ export function renderTopLangsCard(
   options: { layout: TopLangsLayout; theme: ThemeName },
 ): string {
   const palette = THEMES[options.theme];
-  const width = 350;
+  const width = 360;
   const languages = data.languages;
   const rowsCount = Math.max(1, Math.ceil(languages.length / 2));
   const height = languages.length === 0 ? 120 : 105 + rowsCount * 24;
-  const barWidth = 300;
-  const colStep = 155;
-  const colTextWidth = 130;
+  const barWidth = width - 50;
+  const colGap = 16;
+  const colWidth = (barWidth - colGap) / 2;
+  const colStep = colWidth + colGap;
+  const langNameX = 15;
+  const pctReservedWidth = 48;
+  const langNameMaxWidth = colWidth - langNameX - pctReservedWidth;
+  const langNameMaxUnits = langNameMaxWidth / 11;
 
   if (languages.length === 0) {
     return [
@@ -227,9 +248,9 @@ export function renderTopLangsCard(
       const x = col * colStep;
       const y = row * 24;
       const color = sanitizeHexColor(lang.color);
-      const displayLang = truncateText(lang.name, 13);
-      const label = `${escapeXml(displayLang)} ${lang.percentage.toFixed(2)}%`;
-      return `<g transform="translate(${x}, ${y})"><circle cx="5" cy="6" r="5" fill="${color}"/><text x="15" y="10" class="lang-name" clip-path="url(#lang-col-clip)">${label}</text></g>`;
+      const displayLang = truncateText(lang.name, langNameMaxUnits);
+      const pctText = `${lang.percentage.toFixed(2)}%`;
+      return `<g transform="translate(${x}, ${y})"><circle cx="5" cy="6" r="5" fill="${color}"/><text x="${langNameX}" y="10" class="lang-name" clip-path="url(#lang-col-${col}-clip)">${escapeXml(displayLang)}</text><text x="${colWidth}" y="10" text-anchor="end" class="lang-name">${pctText}</text></g>`;
     })
     .join("");
 
@@ -242,7 +263,8 @@ export function renderTopLangsCard(
     `</style>`,
     `<defs>`,
     `<clipPath id="progress-clip"><rect x="0" y="0" width="${barWidth}" height="8" rx="4"/></clipPath>`,
-    `<clipPath id="lang-col-clip"><rect x="15" y="-4" width="${colTextWidth}" height="20"/></clipPath>`,
+    `<clipPath id="lang-col-0-clip"><rect x="${langNameX}" y="-4" width="${langNameMaxWidth}" height="20"/></clipPath>`,
+    `<clipPath id="lang-col-1-clip"><rect x="${langNameX}" y="-4" width="${langNameMaxWidth}" height="20"/></clipPath>`,
     `</defs>`,
     `<rect x="0.5" y="0.5" rx="4.5" height="${height - 1}" width="${width - 1}" fill="${palette.bg}" stroke="${palette.border}"/>`,
     `<g transform="translate(25, 35)"><text x="0" y="0" class="header">Most Used Languages</text></g>`,
