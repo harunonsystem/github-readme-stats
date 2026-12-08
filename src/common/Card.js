@@ -36,7 +36,16 @@ class Card {
     this.hideBorder = false;
     this.hideTitle = false;
 
-    this.border_radius = border_radius;
+    // SEC-003: `border_radius` is interpolated raw into the SVG `rx`
+    // attribute, so coerce untrusted query input into a finite non-negative
+    // number and fall back to the default on anything else (injection
+    // payloads, NaN, negatives, empty strings).
+    const parsedRadius =
+      typeof border_radius === "string" && border_radius.trim() === ""
+        ? NaN
+        : Number(border_radius);
+    this.border_radius =
+      Number.isFinite(parsedRadius) && parsedRadius >= 0 ? parsedRadius : 4.5;
 
     // returns theme based colors with proper overrides and defaults
     this.colors = colors;

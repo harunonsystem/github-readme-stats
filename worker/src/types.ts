@@ -31,6 +31,7 @@ export interface StatsData {
   displayName: string;
   totalStars: number;
   totalCommits: number;
+  commitsTruncated?: boolean;
   privateContribs: number | null;
   totalPRs: number;
   totalIssues: number;

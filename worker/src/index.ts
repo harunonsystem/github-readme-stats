@@ -2,7 +2,9 @@ import {
   buildStatsCacheKey,
   buildTopLangsCacheKey,
   FRESH_CACHE_CONTROL,
+  MAX_CACHE_AGE_SEC,
   readFromCache,
+  readMemoryCache,
   STALE_CACHE_CONTROL,
   writeToCache,
 } from "./cache.ts";
@@ -39,6 +41,7 @@ const ALLOWED_LAYOUTS: ReadonlySet<string> = new Set<TopLangsLayout>([
 export interface HandlerDeps {
   fetchFn?: typeof fetch;
   cacheApi?: CacheLike;
+  now?: () => number;
 }
 
 type RefreshResult =
@@ -211,6 +214,7 @@ async function routeRequest(
 
   const theme = parseThemeParam(url.searchParams.get("theme"));
   const fetchFn = deps.fetchFn ?? fetch;
+  const nowFn = deps.now ?? Date.now;
 
   let cacheKey: string;
   let renderFreshSvg: () => Promise<string>;
@@ -245,7 +249,22 @@ async function routeRequest(
     };
   }
 
-  const cached = await readFromCache(cacheKey, env, deps.cacheApi);
+  const cached = await readFromCache(cacheKey, env, deps.cacheApi, nowFn);
+  const memAfterAsync = readMemoryCache(cacheKey, nowFn());
+
+  if (
+    memAfterAsync?.fresh &&
+    (!cached?.fresh || memAfterAsync.cachedAt > cached.cachedAt)
+  ) {
+    return new Response(memAfterAsync.svg, {
+      status: 200,
+      headers: svgHeaders({
+        "Cache-Control": FRESH_CACHE_CONTROL,
+        "X-Cache": "HIT",
+      }),
+    });
+  }
+
   if (cached?.fresh) {
     return new Response(cached.svg, {
       status: 200,
@@ -256,19 +275,26 @@ async function routeRequest(
     });
   }
 
+  const staleCandidate =
+    cached && memAfterAsync
+      ? memAfterAsync.cachedAt > cached.cachedAt
+        ? memAfterAsync
+        : cached
+      : (cached ?? memAfterAsync);
+
   let refreshPromise = inFlight.get(cacheKey);
   if (!refreshPromise) {
     refreshPromise = (async (): Promise<RefreshResult> => {
       try {
         const svg = await renderFreshSvg();
-        const cachedAt = Date.now();
+        const cachedAt = nowFn();
         writeToCache(cacheKey, svg, env, ctx, deps.cacheApi, cachedAt);
         return { ok: true, svg, cachedAt };
       } catch (err) {
         const retryAfter =
           err instanceof GitHubRateLimitError
             ? err.retryAfterSeconds
-            : getRateLimitRemainingSeconds();
+            : getRateLimitRemainingSeconds(nowFn());
         return { ok: false, retryAfter: retryAfter > 0 ? retryAfter : 60 };
       } finally {
         if (inFlight.get(cacheKey) === refreshPromise) {
@@ -291,8 +317,11 @@ async function routeRequest(
     });
   }
 
-  if (cached) {
-    return new Response(cached.svg, {
+  if (
+    staleCandidate &&
+    nowFn() - staleCandidate.cachedAt <= MAX_CACHE_AGE_SEC * 1000
+  ) {
+    return new Response(staleCandidate.svg, {
       status: 200,
       headers: svgHeaders({
         "Cache-Control": STALE_CACHE_CONTROL,

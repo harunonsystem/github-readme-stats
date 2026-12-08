@@ -90,14 +90,12 @@ function activateRateLimitCooldown(
   const hasValidReset = Number.isFinite(resetEpoch) && resetEpoch > 0;
   const retryAfterSec = parseRetryAfterSeconds(retryAfterHeader, nowMs);
 
-  // Only prioritize x-ratelimit-reset on primary quota exhaustion (remaining === "0").
-  // For secondary rate limits / 429 with Retry-After, prefer Retry-After.
+  // Only use x-ratelimit-reset on primary quota exhaustion (remaining === "0").
+  // For secondary rate limits / 429, use Retry-After if present, otherwise default to MIN_COOLDOWN_SEC.
   if (remainingHeader === "0" && hasValidReset) {
     waitSeconds = resetEpoch - Math.floor(nowMs / 1000);
   } else if (retryAfterSec !== null) {
     waitSeconds = retryAfterSec;
-  } else if (hasValidReset) {
-    waitSeconds = resetEpoch - Math.floor(nowMs / 1000);
   }
 
   const clamped = clampCooldownSeconds(waitSeconds);
@@ -263,17 +261,29 @@ async function callGitHubGraphQL<T extends { user?: unknown }>(
   return payload.data;
 }
 
+// Requires a public-data-only PAT (no private repo scope) so that GraphQL user
+// fields (totalCommitContributions, pullRequests, issues, repositoriesContributedTo)
+// only reflect public activity. When count_private=false, we additionally filter
+// commitContributionsByRepository by !isPrivate as defense-in-depth.
 function buildStatsQuery(includeRestricted: boolean): string {
-  const restrictedField = includeRestricted
-    ? "\n      restrictedContributionsCount"
-    : "";
+  const collectionFields = includeRestricted
+    ? `totalCommitContributions
+      restrictedContributionsCount`
+    : `commitContributionsByRepository(maxRepositories: 100) {
+        repository {
+          isPrivate
+        }
+        contributions {
+          totalCount
+        }
+      }`;
   return `
 query userStats($login: String!, $after: String) {
   user(login: $login) {
     name
     login
     contributionsCollection {
-      totalCommitContributions${restrictedField}
+      ${collectionFields}
     }
     repositoriesContributedTo(
       first: 1
@@ -322,6 +332,10 @@ interface StatsQueryResult {
     contributionsCollection?: {
       totalCommitContributions?: number | null;
       restrictedContributionsCount?: number | null;
+      commitContributionsByRepository?: Array<{
+        repository?: { isPrivate?: boolean | null } | null;
+        contributions?: { totalCount?: number | null } | null;
+      } | null> | null;
     } | null;
     repositoriesContributedTo?: { totalCount?: number | null } | null;
     pullRequests?: { totalCount?: number | null } | null;
@@ -419,10 +433,20 @@ export async function fetchGitHubStats(
   }
 
   const { baseUser, totalStars } = result;
-  const publicCommits =
-    baseUser.contributionsCollection?.totalCommitContributions ?? 0;
-  const rawRestricted =
-    baseUser.contributionsCollection?.restrictedContributionsCount;
+  const collection = baseUser.contributionsCollection;
+  const commitRepos = collection?.commitContributionsByRepository ?? [];
+  const publicRepoCommits = commitRepos.reduce((sum, entry) => {
+    if (entry?.repository?.isPrivate === false) {
+      return sum + (entry.contributions?.totalCount ?? 0);
+    }
+    return sum;
+  }, 0);
+  const usePublicRepoFilter = !countPrivate || usedFallback;
+  const commitsTruncated = usePublicRepoFilter && commitRepos.length >= 100;
+  const totalCommits = usePublicRepoFilter
+    ? publicRepoCommits
+    : (collection?.totalCommitContributions ?? 0);
+  const rawRestricted = collection?.restrictedContributionsCount;
   const privateContribs =
     countPrivate && !usedFallback && typeof rawRestricted === "number"
       ? rawRestricted
@@ -432,7 +456,8 @@ export async function fetchGitHubStats(
     username: baseUser.login || username,
     displayName: baseUser.name || baseUser.login || username,
     totalStars,
-    totalCommits: publicCommits,
+    totalCommits,
+    commitsTruncated,
     privateContribs,
     totalPRs: baseUser.pullRequests?.totalCount ?? 0,
     totalIssues:
